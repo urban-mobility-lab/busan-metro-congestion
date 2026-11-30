@@ -37,22 +37,25 @@ busan-metro-congestion/
 │   │   ├── subway.py              # 지하철 승하차 데이터 정제 및 시간대별 통행 압력/혼잡도 산출
 │   │   ├── weather.py             # 기상청 단기예보 정제 및 결측 보정
 │   │   ├── festival.py            # 부산 축제 정보 1.5km 반경 공간 매핑
-│   │   └── features.py            # 데이터 결합, Cyclical/Target 인코딩 및 최종 Parquet 출력
+│   │   ├── features.py            # 데이터 결합, Cyclical/Target 인코딩 및 최종 Parquet 출력
+│   │   └── gap_safe.py            # 공백기 내성(77일+YoY) 피처 빌더 및 역별 기저 프로파일 인코더
 │   │
 │   └── modeling/                  # 머신러닝/딥러닝 모델링, 평가 및 배치 추론 모듈
 │       ├── __init__.py
 │       ├── baseline.py            # Fast Track: Random Forest / LightGBM 회귀 모델 학습
-│       ├── lstm_net.py            # Accurate Track: PyTorch 시계열 LSTM 네트워크 및 Dataset
-│       ├── ensemble.py            # Two-Track 가중치 블렌딩 앙상블 (RF + LGBM + LSTM)
+│       ├── day_ahead_net.py       # 2-Tier Day-Ahead 신경망 (Tier 0 Bi-LSTM, Tier 1b Seq2Seq LSTM)
+│       ├── ensemble.py            # Two-Track 가중치 블렌딩 앙상블 (RF + LGBM + Day-Ahead LSTM)
 │       ├── metrics.py             # 논문 평가 지표 함수 (MAE, RMSE, R², Pearson r, WAPE, Peak MAE)
-│       └── predict.py             # Set 1(13종) 운영 배치 추론, 산출물 스키마 검증 및 원자적 저장
+│       ├── promotion_gate.py      # Champion vs Challenger 진단 및 3구간 승격 게이트
+│       └── predict.py             # 2-Tier 행별 자동 라우팅 배치 추론, 스키마 검증 및 원자적 저장
 │
 ├── tests/                         # 단위 및 통합 테스트 슈트
 │
 ├── artifacts/                     # 모델 산출물 및 평가 결과 저장소
 │   ├── baseline/
-│   │   ├── checkpoints/           # 학습된 모델 가중치, Scaler, 타깃 인코더 및 매니페스트 (.gitignore 격리)
-│   │   └── metrics.json           # 운영 Set 1 모델 평가 지표 파일
+│   │   ├── checkpoints/           # 2-Tier 모델 가중치(Tier 1b/Tier 0), 인코더(타깃·프로파일) 및 매니페스트 (.gitignore 격리)
+│   │   ├── metrics.json           # 운영 2-Tier 모델 평가 지표 파일
+│   │   └── eval_comparison.json   # Champion vs Challenger 진단 및 승격 게이트 결과 파일
 │   └── ablation/                  # 연구 파이프라인 홀드아웃 비교 평가 산출물 (JSON·Markdown)
 │       └── checkpoints/           # 연구 모델 예측 캐시 (.gitignore 격리)
 │

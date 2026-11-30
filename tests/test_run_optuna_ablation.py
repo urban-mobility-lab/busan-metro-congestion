@@ -20,10 +20,8 @@ from scripts import run_optuna_2track_ablation as ablation
 from scripts.run_optuna_2track_ablation import (
     HISTORY_FEATURES,
     HISTORY_OPERATIONAL_FEATURES,
-    OPERATIONAL_FEATURES,
     RESULTS_FILENAME,
     TABLES_FILENAME,
-    V1_BASELINE,
     SequenceBatcher,
     add_history_features,
     blend_with_seq2seq,
@@ -31,7 +29,6 @@ from scripts.run_optuna_2track_ablation import (
     build_sequence_panel,
     fit_predict_seq2seq,
     prepare_frame,
-    render_markdown,
     run_comparison,
     split_period,
     summarize,
@@ -84,22 +81,75 @@ def make_panel(
     )
 
 
-def _actual(panel: pl.DataFrame, day: date, hour: int = 9) -> float:
-    return panel.filter((pl.col("date") == day) & (pl.col("hour") == hour))[TARGET][0]
+def _actual(panel: pl.DataFrame, day: date, hour: int = 9, station: int = 1) -> float:
+    return float(
+        panel.filter(
+            (pl.col("station_id") == station)
+            & (pl.col("date") == day)
+            & (pl.col("hour") == hour)
+        )[TARGET][0]
+    )
 
 
-def test_history_values_match_definition():
-    panel = make_panel(date(2024, 1, 1), 60, stations=(1,))
+def test_history_values_match_definition_and_isolate_stations():
+    panel = make_panel(date(2024, 1, 1), 60, stations=(1, 2))
     target = date(2024, 2, 20)
-    row = add_history_features(panel).filter(
-        (pl.col("date") == target) & (pl.col("hour") == 9)
+    enriched = add_history_features(panel)
+    row = enriched.filter(
+        (pl.col("station_id") == 1) & (pl.col("date") == target) & (pl.col("hour") == 9)
     )
     assert row["lag_2d"][0] == pytest.approx(_actual(panel, target - timedelta(days=2)))
     weekly = [_actual(panel, target - timedelta(days=7 * w)) for w in (1, 2, 3, 4)]
     assert row["lag_7d"][0] == pytest.approx(weekly[0])
+    assert row["lag_14d"][0] == pytest.approx(weekly[1])
+    assert row["lag_21d"][0] == pytest.approx(weekly[2])
+    assert row["lag_28d"][0] == pytest.approx(weekly[3])
     assert row["mean_4w_same_hour"][0] == pytest.approx(np.mean(weekly))
     last_week = [_actual(panel, target - timedelta(days=d)) for d in range(2, 9)]
     assert row["mean_7d_same_hour"][0] == pytest.approx(np.mean(last_week))
+
+    def _daily_total(day: date) -> float:
+        return float(
+            panel.filter((pl.col("station_id") == 1) & (pl.col("date") == day))[
+                TARGET
+            ].sum()
+        )
+
+    tot_7d = sum(_daily_total(target - timedelta(days=d)) for d in range(2, 9))
+    prev_7d = sum(_daily_total(target - timedelta(days=d)) for d in range(9, 16))
+    assert row["total_7d"][0] == pytest.approx(tot_7d, rel=1e-4)
+    assert row["trend_7d"][0] == pytest.approx(tot_7d / prev_7d, rel=1e-4)
+
+    # 공휴일 래그 검증 (make_panel에서 매월 1일이 공휴일)
+    hol_2d = enriched.filter(
+        (pl.col("station_id") == 1)
+        & (pl.col("date") == date(2024, 2, 3))
+        & (pl.col("hour") == 9)
+    )
+    hol_7d = enriched.filter(
+        (pl.col("station_id") == 1)
+        & (pl.col("date") == date(2024, 2, 8))
+        & (pl.col("hour") == 9)
+    )
+    assert hol_2d["lag_2d_is_holiday"][0] == pytest.approx(1.0)
+    assert hol_7d["lag_7d_is_holiday"][0] == pytest.approx(1.0)
+
+    # 다중 역 격리: 역 2를 극단 변조해도 역 1의 11개 피처는 완전 불변
+    mutated_stn2 = panel.with_columns(
+        pl.when(pl.col("station_id") == 2)
+        .then(pl.col(TARGET) * 100.0 + 50000.0)
+        .otherwise(pl.col(TARGET))
+        .alias(TARGET)
+    )
+    before_s1 = enriched.filter(
+        (pl.col("station_id") == 1) & (pl.col("date") == target)
+    ).select(HISTORY_FEATURES)
+    after_s1 = (
+        add_history_features(mutated_stn2)
+        .filter((pl.col("station_id") == 1) & (pl.col("date") == target))
+        .select(HISTORY_FEATURES)
+    )
+    assert before_s1.equals(after_s1)
 
 
 def test_history_features_ignore_issue_day_and_later_actuals():
@@ -109,12 +159,28 @@ def test_history_features_ignore_issue_day_and_later_actuals():
         pl.when(pl.col("date") >= target - timedelta(days=1))
         .then(pl.col(TARGET) * 1000.0)
         .otherwise(pl.col(TARGET))
-        .alias(TARGET)
+        .alias(TARGET),
+        pl.when(pl.col("date") >= target - timedelta(days=1))
+        .then(~pl.col("is_holiday"))
+        .otherwise(pl.col("is_holiday"))
+        .alias("is_holiday"),
     )
     select = pl.col("date") == target
     before = add_history_features(panel).filter(select).select(HISTORY_FEATURES)
     after = add_history_features(changed).filter(select).select(HISTORY_FEATURES)
+    assert len(before) == 2 * 24
+    assert before.null_count().sum_horizontal().item() == 0
     assert before.equals(after)
+
+    # 양성 경계: 정확히 D-2 실적을 변조하면 lag_2d가 실제로 변경됨
+    changed_d2 = panel.with_columns(
+        pl.when(pl.col("date") == target - timedelta(days=2))
+        .then(pl.col(TARGET) + 5000.0)
+        .otherwise(pl.col(TARGET))
+        .alias(TARGET)
+    )
+    after_d2 = add_history_features(changed_d2).filter(select).select(HISTORY_FEATURES)
+    assert not before.equals(after_d2)
 
 
 def test_prepare_frame_keeps_only_operational_features_without_missing_history():
@@ -146,14 +212,20 @@ def test_split_period_encodes_with_train_targets_only():
     assert test["date"].min() == period[2] and test["date"].max() == period[3]
     with pytest.raises(ValueError):
         split_period(frame, period[0], period[2], period[2], period[3])
+    with pytest.raises(ValueError, match="데이터가 없습니다"):
+        split_period(frame, date(2020, 1, 1), date(2020, 1, 31), period[2], period[3])
 
 
-def test_sequence_panel_rejects_incomplete_grid():
+def test_sequence_panel_rejects_incomplete_grid_and_null_lags():
     frame = prepare_frame(make_panel(date(2024, 1, 1), 40))
     with pytest.raises(ValueError):
         build_sequence_panel(frame.filter(pl.col("date") != date(2024, 2, 3)))
     with pytest.raises(ValueError):
         build_sequence_panel(frame.filter(pl.col("hour") != 5))
+    with pytest.raises(ValueError, match="결측"):
+        build_sequence_panel(
+            frame.with_columns(pl.lit(None, dtype=pl.Float64).alias("lag_7d"))
+        )
 
 
 def test_seq2seq_inputs_exclude_issue_day_and_target_day():
@@ -241,30 +313,9 @@ def test_summarize_reports_six_metrics_and_improvement_against_reference():
     assert versus["v2_blend"]["improvement_pct"] == pytest.approx(50.0)
 
 
-def test_v1_baseline_config_is_valid():
-    assert V1_BASELINE["weights"]["w_rf"] + V1_BASELINE["weights"][
-        "w_lgb"
-    ] == pytest.approx(1.0)
-    assert {"n_estimators", "learning_rate"} <= set(V1_BASELINE["params"]["lgb"])
-    assert {"n_estimators", "max_depth"} <= set(V1_BASELINE["params"]["rf"])
-    assert set(OPERATIONAL_FEATURES) == {
-        "station_target_encoded",
-        "line_num",
-        "station_id",
-        "season",
-        "is_weekend",
-        "is_holiday",
-        "is_holiday_eve",
-        "hour_sin",
-        "hour_cos",
-        "month_sin",
-        "month_cos",
-        "weekday_sin",
-        "weekday_cos",
-    }
-
-
-def test_run_comparison_end_to_end_and_tables_only_cli(tmp_path, monkeypatch):
+def test_run_comparison_end_to_end_cache_reuse_and_tables_only_cli(
+    tmp_path, monkeypatch
+):
     small = {
         "lgb": {"n_estimators": 20, "learning_rate": 0.1, "num_leaves": 15},
         "rf": {"n_estimators": 10, "max_depth": 6, "max_samples": 0.5},
@@ -318,8 +369,9 @@ def test_run_comparison_end_to_end_and_tables_only_cli(tmp_path, monkeypatch):
     saved = json.loads((output / RESULTS_FILENAME).read_text("utf-8"))
     assert saved["metrics"] == results["metrics"]
     markdown = (output / TABLES_FILENAME).read_text("utf-8")
-    assert markdown == render_markdown(results)
-    assert "Peak MAE" in markdown and "v1.0-baseline" in markdown
+    assert "## 6개 지표" in markdown and "Peak MAE" in markdown
+    assert "v1.0-baseline" in markdown and "신뢰구간" in markdown
+    assert "## 학습·예측 시간 (초)" in markdown
     assert sorted(p.name for p in (output / "checkpoints").glob("*.npy")) == [
         "v1_fast.npy",
         "v2_fast.npy",
@@ -327,7 +379,25 @@ def test_run_comparison_end_to_end_and_tables_only_cli(tmp_path, monkeypatch):
         "v2_seq2seq.npy",
     ]
 
-    # --tables-only CLI 재생성 검증
+    # 2회차 실행 시 캐시(.npy) 재사용(재학습 생략) 검증
+    def _fail_if_retrained(*_args, **_kwargs):
+        raise AssertionError("캐시 히트 시 모델 재학습이 호출되면 안 됩니다.")
+
+    monkeypatch.setattr(ablation, "fit_predict_fast", _fail_if_retrained)
+    monkeypatch.setattr(ablation, "predict_seq2seq", _fail_if_retrained)
+    cached_results = run_comparison(
+        panel,
+        output_dir=output,
+        v1={"params": small, "weights": {"w_rf": 0.5, "w_lgb": 0.5}},
+        seq2seq_params=LSTM_PARAMS,
+        seq2seq_seeds=(1,),
+        period=period,
+        device=CPU,
+    )
+    assert cached_results["metrics"] == results["metrics"]
+    cached_markdown = (output / TABLES_FILENAME).read_text("utf-8")
+
+    # --tables-only CLI 재생성 및 결과 JSON 부재 시 FileNotFoundError 검증
     (output / TABLES_FILENAME).unlink()
     monkeypatch.setattr(
         sys,
@@ -340,7 +410,20 @@ def test_run_comparison_end_to_end_and_tables_only_cli(tmp_path, monkeypatch):
         ],
     )
     ablation.main()
-    assert (output / TABLES_FILENAME).read_text("utf-8") == markdown
+    assert (output / TABLES_FILENAME).read_text("utf-8") == cached_markdown
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_optuna_2track_ablation.py",
+            "--output-dir",
+            str(tmp_path / "empty_ablation"),
+            "--tables-only",
+        ],
+    )
+    with pytest.raises(FileNotFoundError, match="비교 결과 JSON"):
+        ablation.main()
 
 
 def test_main_raises_on_missing_feature_file(tmp_path, monkeypatch):
