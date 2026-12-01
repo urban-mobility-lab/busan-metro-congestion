@@ -13,11 +13,13 @@ import numpy as np
 import polars as pl
 import pytest
 import torch
+import yaml
 
 from busan_metro_congestion.modeling.day_ahead_net import (
     DayAheadBundle,
     DayAheadNet,
     fit_day_ahead_bundle,
+    load_day_ahead_config,
     predict_day_ahead_bundle,
 )
 from busan_metro_congestion.modeling.metrics import calculate_rmse
@@ -608,9 +610,98 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     with pytest.raises(FileNotFoundError, match="체크포인트가 없습니다"):
         DayAheadBundle.load(tmp_path / "missing_da.pt", device=CPU)
 
-    seq_net = DayAheadNet(n_stations=2, encoder_dim=16, decoder_dim=18)
+    seq_net = DayAheadNet(
+        n_stations=2,
+        encoder_dim=16,
+        decoder_dim=18,
+        hidden_dim=16,
+        embedding_dim=8,
+        num_layers=1,
+        dropout=0.0,
+    )
     with pytest.raises(ValueError, match="encoder_x"):
         seq_net(None, torch.zeros((1, 24, 18)), torch.zeros((1,), dtype=torch.long))
+
+
+def test_day_ahead_config_loading_and_strict_validation(tmp_path: Path):
+    """Day-Ahead 모델이 자체 하드코딩 대신 configs/config.yaml의 티어별 설정을 로드하고 누락 시 실패함을 검증합니다."""
+    t0_cfg, t0_gap = load_day_ahead_config("zero_lag")
+    t1_cfg, t1_gap = load_day_ahead_config("gap77_yoy")
+    assert t0_gap == GAP_DAYS and t1_gap == GAP_DAYS
+    assert t0_cfg["hidden_dim"] != t1_cfg["hidden_dim"]
+    assert t0_cfg["epochs"] != t1_cfg["epochs"]
+
+    # 사용자 지정 YAML에서 하이퍼파라미터를 그대로 로드해 번들 학습에 반영하는지 검증
+    custom_cfg = {
+        "model": {
+            "gap_days": 91,
+            "tier0": {
+                "day_ahead": {
+                    "hidden_dim": 14,
+                    "embedding_dim": 7,
+                    "num_layers": 1,
+                    "dropout": 0.05,
+                    "lr": 0.004,
+                    "weight_decay": 0.0001,
+                    "epochs": 1,
+                    "batch_size": 16,
+                    "seeds": [99, 100],
+                }
+            },
+            "tier1b": {
+                "day_ahead": {
+                    "hidden_dim": 20,
+                    "embedding_dim": 10,
+                    "num_layers": 2,
+                    "dropout": 0.2,
+                    "lr": 0.002,
+                    "weight_decay": 0.0002,
+                    "epochs": 1,
+                    "batch_size": 16,
+                    "seeds": [42],
+                }
+            },
+        }
+    }
+    cfg_path = tmp_path / "da_custom.yaml"
+    cfg_path.write_text(yaml.safe_dump(custom_cfg), encoding="utf-8")
+
+    train_df = make_synthetic_operational_df(
+        date(2024, 1, 1), days=10, stations=(101, 102)
+    )
+    bundle = fit_day_ahead_bundle(
+        train_df,
+        mode="zero_lag",
+        config_path=cfg_path,
+        device=CPU,
+    )
+    assert bundle.gap_days == 91
+    assert bundle.arch_config["hidden_dim"] == 14
+    assert bundle.arch_config["embedding_dim"] == 7
+    assert bundle.arch_config["num_layers"] == 1
+    assert bundle.arch_config["dropout"] == pytest.approx(0.05)
+    assert len(bundle.models) == 2
+
+    # 실패 경로: 미지원 모드, 미존재 파일, 필수 섹션/키 누락 및 null 값
+    with pytest.raises(ValueError, match="지원하지 않는"):
+        load_day_ahead_config("unknown", config_path=cfg_path)
+    with pytest.raises(FileNotFoundError):
+        load_day_ahead_config("zero_lag", config_path=tmp_path / "missing.yaml")
+
+    missing_key_cfg = tmp_path / "missing_key.yaml"
+    missing_key_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "model": {
+                    "gap_days": 77,
+                    "tier0": {"day_ahead": {"hidden_dim": None}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="필수 키가 누락"):
+        load_day_ahead_config("zero_lag", config_path=missing_key_cfg)
 
 
 def test_attach_inference_gap_safe_features_parity_completeness_and_errors():

@@ -27,9 +27,9 @@ from scipy.optimize import minimize
 
 from busan_metro_congestion.config import (
     ARTIFACTS_DIR,
+    CONFIGS_DIR,
     DEVICE,
     FEATURES_DATA_DIR,
-    PROJECT_ROOT,
     set_seed,
 )
 from busan_metro_congestion.modeling.baseline import (
@@ -59,7 +59,6 @@ from busan_metro_congestion.modeling.promotion_gate import (
 )
 from busan_metro_congestion.preprocess.features import run_feature_pipeline
 from busan_metro_congestion.preprocess.gap_safe import (
-    GAP_DAYS,
     GAP_SAFE_HISTORY_FEATURES,
     MIN_TIER1B_HISTORY_DAYS,
     TARGET_COL,
@@ -77,16 +76,48 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pipeline_runner")
 
+DEFAULT_CONFIG_PATH = CONFIGS_DIR / "config.yaml"
 
-def load_config(config_path: Path) -> dict[str, Any]:
-    """YAML 설정 로드 (파일이 없을 경우 기본 딕셔너리 반환)"""
-    if not config_path.exists():
-        logger.warning(
-            f"설정 파일이 존재하지 않습니다: {config_path}. 기본 설정을 적용합니다."
+
+def load_config(config_path: Path | None = None) -> dict[str, Any]:
+    """YAML 설정 파일 로드 (미존재 시 명시적 FileNotFoundError 발생)"""
+    target = config_path if config_path is not None else DEFAULT_CONFIG_PATH
+    if not target.exists():
+        raise FileNotFoundError(f"설정 파일이 존재하지 않습니다: {target}")
+    with open(target, encoding="utf-8") as f:
+        loaded = yaml.safe_load(f)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"설정 파일 형식이 올바르지 않습니다(매핑 필요): {target}")
+    return loaded
+
+
+def _require_key(cfg: dict[str, Any], key: str, section: str) -> Any:
+    if key not in cfg or cfg[key] is None:
+        raise ValueError(
+            f"설정 파일(config.yaml)의 '{section}.{key}' 값이 누락되었습니다."
         )
-        return {"project": {"seed": 42}}
-    with open(config_path, encoding="utf-8") as f:
-        return yaml.safe_load(f) or {"project": {"seed": 42}}
+    return cfg[key]
+
+
+def _resolve_tier_configs(
+    model_cfg: dict[str, Any], tier_name: str
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """model.<tier_name> 아래의 lightgbm, random_forest, day_ahead 설정을 엄격 추출합니다."""
+    tier_cfg = model_cfg.get(tier_name)
+    if not isinstance(tier_cfg, dict):
+        raise ValueError(
+            f"설정 파일(config.yaml)에 'model.{tier_name}' 섹션이 누락되었습니다."
+        )
+    lgb_cfg = tier_cfg.get("lightgbm")
+    rf_cfg = tier_cfg.get("random_forest")
+    da_cfg = tier_cfg.get("day_ahead")
+    if not isinstance(lgb_cfg, dict):
+        raise ValueError(f"'model.{tier_name}.lightgbm' 섹션이 누락되었습니다.")
+    if not isinstance(rf_cfg, dict):
+        raise ValueError(f"'model.{tier_name}.random_forest' 섹션이 누락되었습니다.")
+    if not isinstance(da_cfg, dict):
+        raise ValueError(f"'model.{tier_name}.day_ahead' 섹션이 누락되었습니다.")
+    return lgb_cfg, rf_cfg, da_cfg
 
 
 def _make_temp_sibling(target_path: Path) -> Path:
@@ -228,35 +259,43 @@ def _optimize_two_weights_rmse(
     return w1, 1.0 - w1
 
 
-def _build_lgb_model(lgb_cfg: dict[str, Any], seed: int) -> lgb.LGBMRegressor:
+def _build_lgb_model(
+    lgb_cfg: dict[str, Any], seed: int, section: str = "lightgbm"
+) -> lgb.LGBMRegressor:
     return lgb.LGBMRegressor(
-        n_estimators=int(lgb_cfg.get("n_estimators", 120)),
-        learning_rate=float(lgb_cfg.get("learning_rate", 0.09224717157613284)),
-        num_leaves=int(lgb_cfg.get("num_leaves", 80)),
-        max_depth=int(lgb_cfg.get("max_depth", 10)),
-        min_child_samples=int(lgb_cfg.get("min_child_samples", 16)),
-        subsample=float(lgb_cfg.get("subsample", 0.7196425388297226)),
+        n_estimators=int(_require_key(lgb_cfg, "n_estimators", section)),
+        learning_rate=float(_require_key(lgb_cfg, "learning_rate", section)),
+        num_leaves=int(_require_key(lgb_cfg, "num_leaves", section)),
+        max_depth=int(_require_key(lgb_cfg, "max_depth", section)),
+        min_child_samples=int(_require_key(lgb_cfg, "min_child_samples", section)),
+        subsample=float(_require_key(lgb_cfg, "subsample", section)),
         subsample_freq=1,
-        colsample_bytree=float(lgb_cfg.get("colsample_bytree", 0.7408242887997989)),
-        reg_alpha=float(lgb_cfg.get("reg_alpha", 0.976720358115074)),
-        reg_lambda=float(lgb_cfg.get("reg_lambda", 0.02617647983747478)),
+        colsample_bytree=float(_require_key(lgb_cfg, "colsample_bytree", section)),
+        reg_alpha=float(_require_key(lgb_cfg, "reg_alpha", section)),
+        reg_lambda=float(_require_key(lgb_cfg, "reg_lambda", section)),
         random_state=seed,
         deterministic=True,
         force_col_wise=True,
-        n_jobs=int(lgb_cfg.get("n_jobs", 8)),
+        n_jobs=int(_require_key(lgb_cfg, "n_jobs", section)),
         verbose=-1,
     )
 
 
-def _build_rf_model(rf_cfg: dict[str, Any], seed: int) -> SafeRandomForestRegressor:
+def _build_rf_model(
+    rf_cfg: dict[str, Any], seed: int, section: str = "random_forest"
+) -> SafeRandomForestRegressor:
+    if "max_depth" not in rf_cfg:
+        raise ValueError(
+            f"설정 파일(config.yaml)의 '{section}.max_depth' 값이 누락되었습니다."
+        )
     return SafeRandomForestRegressor(
-        n_estimators=int(rf_cfg.get("n_estimators", 75)),
-        max_depth=rf_cfg.get("max_depth", 16),
-        min_samples_split=int(rf_cfg.get("min_samples_split", 8)),
-        min_samples_leaf=int(rf_cfg.get("min_samples_leaf", 3)),
-        max_samples=float(rf_cfg.get("max_samples", 0.3)),
+        n_estimators=int(_require_key(rf_cfg, "n_estimators", section)),
+        max_depth=rf_cfg["max_depth"],
+        min_samples_split=int(_require_key(rf_cfg, "min_samples_split", section)),
+        min_samples_leaf=int(_require_key(rf_cfg, "min_samples_leaf", section)),
+        max_samples=float(_require_key(rf_cfg, "max_samples", section)),
         random_state=seed,
-        n_jobs=int(rf_cfg.get("n_jobs", 8)),
+        n_jobs=int(_require_key(rf_cfg, "n_jobs", section)),
     )
 
 
@@ -267,13 +306,18 @@ def _fit_predict_tier_trees(
     lgb_cfg: dict[str, Any],
     rf_cfg: dict[str, Any],
     seed: int,
+    tier_name: str = "model",
 ) -> tuple[Any, Any, np.ndarray | None, np.ndarray | None]:
     X_tr = np.ascontiguousarray(
         train_df.select(feature_cols).to_numpy(), dtype=np.float32
     )
     y_tr = np.ascontiguousarray(train_df[TARGET_COL].to_numpy(), dtype=np.float32)
-    lgb_model = _build_lgb_model(lgb_cfg, seed=seed)
-    rf_model = _build_rf_model(rf_cfg, seed=seed)
+    lgb_model = _build_lgb_model(
+        lgb_cfg, seed=seed, section=f"model.{tier_name}.lightgbm"
+    )
+    rf_model = _build_rf_model(
+        rf_cfg, seed=seed, section=f"model.{tier_name}.random_forest"
+    )
     lgb_model.fit(X_tr, y_tr)
     rf_model.fit(X_tr, y_tr)
 
@@ -292,23 +336,28 @@ def _fit_predict_tier_trees(
     return lgb_model, rf_model, pred_lgb, pred_rf
 
 
-def _parse_da_cfg(da_cfg: dict[str, Any], seed: int, is_tune: bool) -> dict[str, Any]:
-    raw_seeds = da_cfg.get("seeds", [seed, seed + 1, seed + 2])
+def _parse_da_cfg(
+    da_cfg: dict[str, Any],
+    seed: int,
+    is_tune: bool,
+    section: str = "day_ahead",
+) -> dict[str, Any]:
+    raw_seeds = _require_key(da_cfg, "seeds", section)
     seeds = (seed,) if is_tune else tuple(int(s) for s in raw_seeds)
-    epochs = int(
-        da_cfg.get("tune_epochs", da_cfg.get("epochs", 30))
-        if is_tune
-        else da_cfg.get("final_epochs", da_cfg.get("epochs", 30))
-    )
+    epoch_key = "tune_epochs" if is_tune else "final_epochs"
+    if epoch_key in da_cfg and da_cfg[epoch_key] is not None:
+        epochs = int(da_cfg[epoch_key])
+    else:
+        epochs = int(_require_key(da_cfg, "epochs", section))
     return {
-        "hidden_dim": int(da_cfg.get("hidden_dim", 64)),
-        "embedding_dim": int(da_cfg.get("embedding_dim", 16)),
-        "num_layers": int(da_cfg.get("num_layers", 2)),
-        "dropout": float(da_cfg.get("dropout", 0.28184968246925673)),
-        "lr": float(da_cfg.get("lr", 0.002354770601447807)),
-        "weight_decay": float(da_cfg.get("weight_decay", 0.0002463768595899747)),
+        "hidden_dim": int(_require_key(da_cfg, "hidden_dim", section)),
+        "embedding_dim": int(_require_key(da_cfg, "embedding_dim", section)),
+        "num_layers": int(_require_key(da_cfg, "num_layers", section)),
+        "dropout": float(_require_key(da_cfg, "dropout", section)),
+        "lr": float(_require_key(da_cfg, "lr", section)),
+        "weight_decay": float(_require_key(da_cfg, "weight_decay", section)),
         "epochs": epochs,
-        "batch_size": int(da_cfg.get("batch_size", 512)),
+        "batch_size": int(_require_key(da_cfg, "batch_size", section)),
         "seeds": seeds,
     }
 
@@ -339,13 +388,15 @@ def _train_and_eval_tier(
     # 1) 검증 분할에서 가중치 탐색
     y_val = val_df[TARGET_COL].to_numpy().astype(np.float64)
     _, _, val_lgb, val_rf = _fit_predict_tier_trees(
-        tr_df, val_df, feature_cols, lgb_cfg, rf_cfg, seed=seed
+        tr_df, val_df, feature_cols, lgb_cfg, rf_cfg, seed=seed, tier_name=tier_name
     )
     assert val_lgb is not None and val_rf is not None
     w_rf, w_lgb = _optimize_two_weights_rmse(y_val, val_rf, val_lgb)
     val_fast = blend_fast_track(val_rf, val_lgb, w_rf=w_rf, w_lgb=w_lgb)
 
-    tune_da_kwargs = _parse_da_cfg(da_cfg, seed=seed, is_tune=True)
+    tune_da_kwargs = _parse_da_cfg(
+        da_cfg, seed=seed, is_tune=True, section=f"model.{tier_name}.day_ahead"
+    )
     da_tune = fit_day_ahead_bundle(
         tr_df,
         mode=nn_mode,
@@ -367,14 +418,16 @@ def _train_and_eval_tier(
     hol_test = ho_test["is_holiday"].to_numpy()
 
     ho_lgb, ho_rf, pred_lgb, pred_rf = _fit_predict_tier_trees(
-        ho_train, ho_test, feature_cols, lgb_cfg, rf_cfg, seed=seed
+        ho_train, ho_test, feature_cols, lgb_cfg, rf_cfg, seed=seed, tier_name=tier_name
     )
     assert pred_lgb is not None and pred_rf is not None
     pred_fast = np.clip(
         blend_fast_track(pred_rf, pred_lgb, w_rf=w_rf, w_lgb=w_lgb), 0.0, None
     )
 
-    final_da_kwargs = _parse_da_cfg(da_cfg, seed=seed, is_tune=False)
+    final_da_kwargs = _parse_da_cfg(
+        da_cfg, seed=seed, is_tune=False, section=f"model.{tier_name}.day_ahead"
+    )
     ho_da = fit_day_ahead_bundle(
         ho_train,
         mode=nn_mode,
@@ -552,25 +605,38 @@ def run_pipeline(
             "사용자 지정 날짜 범위를 사용하려면 train_start와 val_start가 모두 지정되어야 합니다."
         )
 
-    cfg = config_dict or {}
-    seed = int(cfg.get("project", {}).get("seed", 42))
+    cfg = load_config() if config_dict is None else config_dict
+    project_cfg = cfg.get("project", {})
+    seed = int(_require_key(project_cfg, "seed", "project"))
     set_seed(seed)
 
-    model_cfg = cfg.get("model", {})
-    gap_days = int(model_cfg.get("gap_days", GAP_DAYS))
-    lgb_cfg = model_cfg.get("lightgbm", {})
-    rf_cfg = model_cfg.get("random_forest", {})
-    da_cfg = model_cfg.get("day_ahead", {})
-    max_degr_ratio = float(
-        cfg.get("promotion_gate", {}).get(
-            "max_rmse_degradation_ratio", DEFAULT_MAX_RMSE_DEGRADATION_RATIO
+    gap_days: int = 0
+    t0_lgb_cfg: dict[str, Any] = {}
+    t0_rf_cfg: dict[str, Any] = {}
+    t0_da_cfg: dict[str, Any] = {}
+    t1_lgb_cfg: dict[str, Any] = {}
+    t1_rf_cfg: dict[str, Any] = {}
+    t1_da_cfg: dict[str, Any] = {}
+    max_degr_ratio = DEFAULT_MAX_RMSE_DEGRADATION_RATIO
+
+    if step != "preprocess":
+        model_cfg = cfg.get("model")
+        if not isinstance(model_cfg, dict):
+            raise ValueError("설정 파일(config.yaml)에 'model' 섹션이 누락되었습니다.")
+        gap_days = int(_require_key(model_cfg, "gap_days", "model"))
+        t0_lgb_cfg, t0_rf_cfg, t0_da_cfg = _resolve_tier_configs(model_cfg, "tier0")
+        t1_lgb_cfg, t1_rf_cfg, t1_da_cfg = _resolve_tier_configs(model_cfg, "tier1b")
+        max_degr_ratio = float(
+            cfg.get("promotion_gate", {}).get(
+                "max_rmse_degradation_ratio", DEFAULT_MAX_RMSE_DEGRADATION_RATIO
+            )
         )
-    )
 
     logger.info("=" * 60)
     logger.info("부산 지하철 혼잡도 2-Tier Gap-Safe 운영 파이프라인 시작")
     logger.info(f"   - 실행 디바이스: {DEVICE}")
-    logger.info(f"   - 공백기 허용 한도: {gap_days}일 (Tier 1b + Tier 0 폴백)")
+    if step != "preprocess":
+        logger.info(f"   - 공백기 허용 한도: {gap_days}일 (Tier 1b + Tier 0 폴백)")
     logger.info(f"   - 실행 단계: {step}")
     logger.info("=" * 60)
 
@@ -655,9 +721,9 @@ def run_pipeline(
         ho_test=ho_test,
         history_df=None,
         gap_days=gap_days,
-        lgb_cfg=lgb_cfg,
-        rf_cfg=rf_cfg,
-        da_cfg=da_cfg,
+        lgb_cfg=t0_lgb_cfg,
+        rf_cfg=t0_rf_cfg,
+        da_cfg=t0_da_cfg,
         seed=seed,
     )
 
@@ -692,9 +758,9 @@ def run_pipeline(
                 ho_test=t1_ho_te,
                 history_df=df_enriched,
                 gap_days=gap_days,
-                lgb_cfg=lgb_cfg,
-                rf_cfg=rf_cfg,
-                da_cfg=da_cfg,
+                lgb_cfg=t1_lgb_cfg,
+                rf_cfg=t1_rf_cfg,
+                da_cfg=t1_da_cfg,
                 seed=seed,
             )
         except ValueError as exc:
@@ -724,9 +790,17 @@ def run_pipeline(
         deploy_df, _, deploy_stn_enc, deploy_prof_enc = _apply_split_encoders(
             df_enriched, None, seed=seed
         )
-        final_da_kwargs = _parse_da_cfg(da_cfg, seed=seed, is_tune=False)
+        t0_final_da_kwargs = _parse_da_cfg(
+            t0_da_cfg, seed=seed, is_tune=False, section="model.tier0.day_ahead"
+        )
         deploy_t0_lgb, deploy_t0_rf, _, _ = _fit_predict_tier_trees(
-            deploy_df, None, TIER0_FEATURES, lgb_cfg, rf_cfg, seed=seed
+            deploy_df,
+            None,
+            TIER0_FEATURES,
+            t0_lgb_cfg,
+            t0_rf_cfg,
+            seed=seed,
+            tier_name="tier0",
         )
         deploy_t0_da = fit_day_ahead_bundle(
             deploy_df,
@@ -734,12 +808,21 @@ def run_pipeline(
             history_df=None,
             gap_days=gap_days,
             device=DEVICE,
-            **final_da_kwargs,
+            **t0_final_da_kwargs,
         )
         if tier1b_available and tier1b_eval is not None:
             t1_deploy_df = _filter_tier1b_valid_rows(deploy_df)
+            t1_final_da_kwargs = _parse_da_cfg(
+                t1_da_cfg, seed=seed, is_tune=False, section="model.tier1b.day_ahead"
+            )
             deploy_t1_lgb, deploy_t1_rf, _, _ = _fit_predict_tier_trees(
-                t1_deploy_df, None, TIER1B_FEATURES, lgb_cfg, rf_cfg, seed=seed
+                t1_deploy_df,
+                None,
+                TIER1B_FEATURES,
+                t1_lgb_cfg,
+                t1_rf_cfg,
+                seed=seed,
+                tier_name="tier1b",
             )
             deploy_t1_da = fit_day_ahead_bundle(
                 t1_deploy_df,
@@ -747,7 +830,7 @@ def run_pipeline(
                 history_df=deploy_df,
                 gap_days=gap_days,
                 device=DEVICE,
-                **final_da_kwargs,
+                **t1_final_da_kwargs,
             )
 
     # 승격 게이트 평가 및 영속화
@@ -783,11 +866,21 @@ def run_pipeline(
             "available": True,
             "selected_features": TIER0_FEATURES,
             "weights": tier0_eval["weights"],
+            "hyperparameters": {
+                "lightgbm": t0_lgb_cfg,
+                "random_forest": t0_rf_cfg,
+                "day_ahead": t0_da_cfg,
+            },
         },
         "tier1b": {
             "available": bool(tier1b_available and tier1b_eval is not None),
             "selected_features": TIER1B_FEATURES,
             "weights": tier1b_eval["weights"] if tier1b_eval is not None else None,
+            "hyperparameters": {
+                "lightgbm": t1_lgb_cfg,
+                "random_forest": t1_rf_cfg,
+                "day_ahead": t1_da_cfg,
+            },
         },
     }
 
@@ -897,7 +990,6 @@ def run_pipeline(
 
 def build_parser() -> argparse.ArgumentParser:
     """CLI 파서 정의 (2-Tier Gap-Safe 운영 train 및 predict 모드 분리)"""
-    default_config_path = PROJECT_ROOT / "configs" / "config.yaml"
     parser = argparse.ArgumentParser(
         description="부산 지하철 혼잡도 예측 2-Tier Gap-Safe 운영 E2E 파이프라인"
     )
@@ -912,7 +1004,7 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument(
         "--config",
         type=str,
-        default=str(default_config_path),
+        default=str(DEFAULT_CONFIG_PATH),
         help="설정 YAML 파일 경로",
     )
     train_parser.add_argument(

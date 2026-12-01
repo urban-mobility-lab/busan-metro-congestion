@@ -20,14 +20,16 @@ import numpy as np
 import polars as pl
 import torch
 import torch.nn as nn
+import yaml
 
-from busan_metro_congestion.config import DEVICE
+from busan_metro_congestion.config import CONFIGS_DIR, DEVICE
 from busan_metro_congestion.preprocess.gap_safe import (
-    GAP_DAYS,
     TARGET_COL,
     YOY_LAG_DAYS,
     add_day_type,
 )
+
+DEFAULT_CONFIG_PATH = CONFIGS_DIR / "config.yaml"
 
 HOURS_PER_DAY = 24
 ENCODER_CALENDAR = [
@@ -58,10 +60,10 @@ class DayAheadNet(nn.Module):
         n_stations: int,
         encoder_dim: int,
         decoder_dim: int,
-        hidden_dim: int = 64,
-        embedding_dim: int = 16,
-        num_layers: int = 2,
-        dropout: float = 0.25,
+        hidden_dim: int,
+        embedding_dim: int,
+        num_layers: int,
+        dropout: float,
     ) -> None:
         super().__init__()
         self.n_stations = n_stations
@@ -445,25 +447,121 @@ def _build_tier1b_encoder_arrays(
     return enc_arr, valid_mask
 
 
+def load_day_ahead_config(
+    mode: str,
+    config_path: Path | str = DEFAULT_CONFIG_PATH,
+) -> tuple[dict[str, Any], int]:
+    """configs/config.yaml에서 해당 모드('zero_lag'->tier0, 'gap77_yoy'->tier1b)의 하이퍼파라미터와 gap_days를 로드합니다."""
+    if mode == "zero_lag":
+        tier_key = "tier0"
+    elif mode == "gap77_yoy":
+        tier_key = "tier1b"
+    else:
+        raise ValueError(f"지원하지 않는 Day-Ahead 모드입니다: {mode}")
+
+    cfg_path = Path(config_path)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"설정 파일을 찾을 수 없습니다: {cfg_path}")
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    model_cfg = cfg.get("model")
+    if not isinstance(model_cfg, dict) or not isinstance(model_cfg.get(tier_key), dict):
+        raise ValueError(f"설정 파일({cfg_path})에 'model.{tier_key}' 섹션이 없습니다.")
+    if "gap_days" not in model_cfg or model_cfg["gap_days"] is None:
+        raise ValueError(f"설정 파일({cfg_path})에 'model.gap_days'가 없습니다.")
+    da_cfg = model_cfg[tier_key].get("day_ahead")
+    if not isinstance(da_cfg, dict):
+        raise ValueError(
+            f"설정 파일({cfg_path})에 'model.{tier_key}.day_ahead' 섹션이 없습니다."
+        )
+    required = (
+        "hidden_dim",
+        "embedding_dim",
+        "num_layers",
+        "dropout",
+        "lr",
+        "weight_decay",
+        "epochs",
+        "batch_size",
+        "seeds",
+    )
+    missing = [k for k in required if k not in da_cfg or da_cfg[k] is None]
+    if missing:
+        raise ValueError(
+            f"설정 파일({cfg_path}) 'model.{tier_key}.day_ahead'에 필수 키가 누락되었습니다: {missing}"
+        )
+    return da_cfg, int(model_cfg["gap_days"])
+
+
 def fit_day_ahead_bundle(
     train_df: pl.DataFrame,
     mode: str = "zero_lag",
     history_df: pl.DataFrame | None = None,
-    gap_days: int = GAP_DAYS,
-    hidden_dim: int = 64,
-    embedding_dim: int = 16,
-    num_layers: int = 2,
-    dropout: float = 0.28,
-    lr: float = 2.35e-3,
-    weight_decay: float = 2.46e-4,
-    epochs: int = 30,
-    batch_size: int = 512,
-    seeds: tuple[int, ...] = (42, 43, 44),
+    gap_days: int | None = None,
+    hidden_dim: int | None = None,
+    embedding_dim: int | None = None,
+    num_layers: int | None = None,
+    dropout: float | None = None,
+    lr: float | None = None,
+    weight_decay: float | None = None,
+    epochs: int | None = None,
+    batch_size: int | None = None,
+    seeds: tuple[int, ...] | None = None,
+    config_path: Path | str = DEFAULT_CONFIG_PATH,
     device: torch.device = DEVICE,
 ) -> DayAheadBundle:
-    """Tier 0('zero_lag') 또는 Tier 1b('gap77_yoy') Day-Ahead 신경망 번들을 학습합니다."""
+    """Tier 0('zero_lag') 또는 Tier 1b('gap77_yoy') Day-Ahead 신경망 번들을 학습합니다.
+
+    미지정 하이퍼파라미터는 코드 내 하드코딩 대신 configs/config.yaml의 해당 티어 설정에서 로드합니다.
+    """
     if mode not in ("zero_lag", "gap77_yoy"):
         raise ValueError(f"지원하지 않는 Day-Ahead 모드입니다: {mode}")
+
+    need_cfg = any(
+        v is None
+        for v in (
+            gap_days,
+            hidden_dim,
+            embedding_dim,
+            num_layers,
+            dropout,
+            lr,
+            weight_decay,
+            epochs,
+            batch_size,
+            seeds,
+        )
+    )
+    if need_cfg:
+        yaml_da, yaml_gap_days = load_day_ahead_config(mode, config_path=config_path)
+        gap_days = int(yaml_gap_days if gap_days is None else gap_days)
+        hidden_dim = int(yaml_da["hidden_dim"] if hidden_dim is None else hidden_dim)
+        embedding_dim = int(
+            yaml_da["embedding_dim"] if embedding_dim is None else embedding_dim
+        )
+        num_layers = int(yaml_da["num_layers"] if num_layers is None else num_layers)
+        dropout = float(yaml_da["dropout"] if dropout is None else dropout)
+        lr = float(yaml_da["lr"] if lr is None else lr)
+        weight_decay = float(
+            yaml_da["weight_decay"] if weight_decay is None else weight_decay
+        )
+        epochs = int(yaml_da["epochs"] if epochs is None else epochs)
+        batch_size = int(yaml_da["batch_size"] if batch_size is None else batch_size)
+        seeds = (
+            tuple(int(s) for s in yaml_da["seeds"])
+            if seeds is None
+            else tuple(int(s) for s in seeds)
+        )
+
+    assert gap_days is not None
+    assert hidden_dim is not None
+    assert embedding_dim is not None
+    assert num_layers is not None
+    assert dropout is not None
+    assert lr is not None
+    assert weight_decay is not None
+    assert epochs is not None
+    assert batch_size is not None
+    assert seeds is not None
 
     station_ids = sorted(int(s) for s in train_df["station_id"].unique().to_list())
     scale, prof_dt, prof_wd, loss_scale = _compute_station_profile_arrays(

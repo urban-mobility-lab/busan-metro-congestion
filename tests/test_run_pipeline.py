@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 import pytest
+import yaml
 
 import busan_metro_congestion.run_pipeline as pipeline_mod
 from busan_metro_congestion.config import SAMPLES_DIR
@@ -39,9 +40,12 @@ from busan_metro_congestion.preprocess.gap_safe import (
 from busan_metro_congestion.preprocess.subway import StationTargetEncoder
 from busan_metro_congestion.run_pipeline import (
     _apply_split_encoders,
+    _build_lgb_model,
+    _build_rf_model,
     _load_existing_champion_metrics,
     _optimize_two_weights_rmse,
     _parse_da_cfg,
+    _resolve_tier_configs,
     _save_checkpoints_atomic,
     load_config,
     main,
@@ -53,22 +57,75 @@ FAST_TEST_CONFIG: dict[str, Any] = {
     "project": {"seed": 42, "version": "0.2.0"},
     "model": {
         "gap_days": GAP_DAYS,
-        "lightgbm": {"n_estimators": 15, "num_leaves": 15, "n_jobs": 2},
-        "random_forest": {
-            "n_estimators": 10,
-            "max_depth": 6,
-            "max_samples": 0.5,
-            "n_jobs": 2,
+        "tier0": {
+            "lightgbm": {
+                "n_estimators": 12,
+                "learning_rate": 0.1,
+                "num_leaves": 15,
+                "max_depth": 6,
+                "min_child_samples": 10,
+                "subsample": 0.8,
+                "colsample_bytree": 0.8,
+                "reg_alpha": 0.1,
+                "reg_lambda": 0.2,
+                "n_jobs": 2,
+            },
+            "random_forest": {
+                "n_estimators": 8,
+                "max_depth": 5,
+                "min_samples_split": 4,
+                "min_samples_leaf": 2,
+                "max_samples": 0.5,
+                "n_jobs": 2,
+            },
+            "day_ahead": {
+                "hidden_dim": 12,
+                "embedding_dim": 6,
+                "num_layers": 1,
+                "dropout": 0.0,
+                "lr": 0.003,
+                "weight_decay": 0.0001,
+                "epochs": 2,
+                "tune_epochs": 1,
+                "final_epochs": 2,
+                "batch_size": 32,
+                "seeds": [42],
+            },
         },
-        "day_ahead": {
-            "hidden_dim": 16,
-            "embedding_dim": 8,
-            "num_layers": 1,
-            "dropout": 0.0,
-            "tune_epochs": 2,
-            "final_epochs": 2,
-            "batch_size": 32,
-            "seeds": [42],
+        "tier1b": {
+            "lightgbm": {
+                "n_estimators": 17,
+                "learning_rate": 0.08,
+                "num_leaves": 19,
+                "max_depth": 7,
+                "min_child_samples": 12,
+                "subsample": 0.75,
+                "colsample_bytree": 0.75,
+                "reg_alpha": 0.5,
+                "reg_lambda": 0.05,
+                "n_jobs": 2,
+            },
+            "random_forest": {
+                "n_estimators": 11,
+                "max_depth": 8,
+                "min_samples_split": 6,
+                "min_samples_leaf": 3,
+                "max_samples": 0.4,
+                "n_jobs": 2,
+            },
+            "day_ahead": {
+                "hidden_dim": 16,
+                "embedding_dim": 8,
+                "num_layers": 1,
+                "dropout": 0.1,
+                "lr": 0.002,
+                "weight_decay": 0.0002,
+                "epochs": 2,
+                "tune_epochs": 1,
+                "final_epochs": 2,
+                "batch_size": 32,
+                "seeds": [42],
+            },
         },
     },
 }
@@ -94,13 +151,60 @@ def isolated_sample_pipeline(
 
 
 def test_load_config_and_helper_utilities(tmp_path: Path):
-    """설정 로드, _optimize_two_weights_rmse 수렴, _parse_da_cfg 분기, Champion 로더 방어를 검증합니다."""
-    # 1) load_config
+    """설정 로드(실제 config.yaml·누락 실패), _optimize_two_weights_rmse 수렴, 티어별 엄격 파싱, Champion 로더 방어를 검증합니다."""
+    # 1) load_config: 미존재 파일 -> FileNotFoundError, 비매핑 YAML -> ValueError
     non_existent = tmp_path / "not_found.yaml"
-    assert load_config(non_existent).get("project", {}).get("seed") == 42
+    with pytest.raises(FileNotFoundError):
+        load_config(non_existent)
+
+    bad_yaml = tmp_path / "list.yaml"
+    bad_yaml.write_text("- item1\n- item2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="매핑"):
+        load_config(bad_yaml)
+
     custom_yaml = tmp_path / "custom.yaml"
     custom_yaml.write_text("project:\n  seed: 2026\n", encoding="utf-8")
     assert load_config(custom_yaml).get("project", {}).get("seed") == 2026
+
+    # 실제 운영 configs/config.yaml 로드 및 tier0 / tier1b 전체 모델 빌더 검증
+    prod_cfg = load_config()
+    t0_lgb_cfg, t0_rf_cfg, t0_da_cfg = _resolve_tier_configs(prod_cfg["model"], "tier0")
+    t1_lgb_cfg, t1_rf_cfg, t1_da_cfg = _resolve_tier_configs(
+        prod_cfg["model"], "tier1b"
+    )
+    t0_lgb = _build_lgb_model(t0_lgb_cfg, seed=42, section="model.tier0.lightgbm")
+    t1_lgb = _build_lgb_model(t1_lgb_cfg, seed=42, section="model.tier1b.lightgbm")
+    t0_rf = _build_rf_model(t0_rf_cfg, seed=42, section="model.tier0.random_forest")
+    t1_rf = _build_rf_model(t1_rf_cfg, seed=42, section="model.tier1b.random_forest")
+    t0_da = _parse_da_cfg(t0_da_cfg, seed=42, is_tune=False)
+    t1_da = _parse_da_cfg(t1_da_cfg, seed=42, is_tune=False)
+    assert t0_lgb.n_estimators == t0_lgb_cfg["n_estimators"]
+    assert t1_lgb.n_estimators == t1_lgb_cfg["n_estimators"]
+    assert t0_lgb.n_estimators != t1_lgb.n_estimators
+    assert t0_rf.max_depth == t0_rf_cfg["max_depth"]
+    assert t1_rf.max_depth == t1_rf_cfg["max_depth"]
+    assert t0_da["hidden_dim"] == t0_da_cfg["hidden_dim"]
+    assert t1_da["hidden_dim"] == t1_da_cfg["hidden_dim"]
+    assert t0_da["epochs"] == t0_da_cfg["epochs"]
+    assert t1_da["epochs"] == t1_da_cfg["epochs"]
+
+    # 필수 섹션/키 누락 시 하드코딩 폴백 없이 ValueError 발생 검증
+    with pytest.raises(ValueError, match="model.tier0"):
+        _resolve_tier_configs({}, "tier0")
+    with pytest.raises(ValueError, match="n_estimators"):
+        _build_lgb_model(
+            {k: v for k, v in t0_lgb_cfg.items() if k != "n_estimators"}, seed=42
+        )
+    with pytest.raises(ValueError, match="max_depth"):
+        _build_rf_model(
+            {k: v for k, v in t0_rf_cfg.items() if k != "max_depth"}, seed=42
+        )
+    with pytest.raises(ValueError, match="hidden_dim"):
+        _parse_da_cfg(
+            {k: v for k, v in t0_da_cfg.items() if k != "hidden_dim"},
+            seed=42,
+            is_tune=False,
+        )
 
     # 2) _optimize_two_weights_rmse 실제 최적 수렴 검증
     y = np.array([100.0, 200.0, 300.0, 400.0])
@@ -111,12 +215,24 @@ def test_load_config_and_helper_utilities(tmp_path: Path):
     w1_rev, w2_rev = _optimize_two_weights_rmse(y, y.copy(), y - 60.0)
     assert w1_rev > 0.99 and w2_rev < 0.01
 
-    # 3) _parse_da_cfg tune vs final 분기
-    da_cfg = {"tune_epochs": 5, "final_epochs": 25, "seeds": [11, 22, 33]}
+    # 3) _parse_da_cfg tune vs final 분기 (tune_epochs / final_epochs 오버라이드 및 epochs 기본값)
+    da_cfg = {
+        **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
+        "tune_epochs": 5,
+        "final_epochs": 25,
+        "seeds": [11, 22, 33],
+    }
     tune_parsed = _parse_da_cfg(da_cfg, seed=7, is_tune=True)
     final_parsed = _parse_da_cfg(da_cfg, seed=7, is_tune=False)
     assert tune_parsed["epochs"] == 5 and tune_parsed["seeds"] == (7,)
     assert final_parsed["epochs"] == 25 and final_parsed["seeds"] == (11, 22, 33)
+
+    da_cfg_epochs_only = {
+        k: v for k, v in da_cfg.items() if k not in ("tune_epochs", "final_epochs")
+    }
+    da_cfg_epochs_only["epochs"] = 18
+    assert _parse_da_cfg(da_cfg_epochs_only, seed=7, is_tune=True)["epochs"] == 18
+    assert _parse_da_cfg(da_cfg_epochs_only, seed=7, is_tune=False)["epochs"] == 18
 
     # 4) _load_existing_champion_metrics: 미존재 / 손상 JSON / 레거시 포맷 / 2-Tier 포맷
     assert _load_existing_champion_metrics(tmp_path / "missing.json") is None
@@ -155,36 +271,46 @@ def test_run_pipeline_preprocess_step(isolated_sample_pipeline: Path):
 
 
 def test_run_pipeline_short_sample_trains_tier0_and_propagates_config(
-    tmp_path: Path, isolated_sample_pipeline: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated_sample_pipeline: Path
 ):
-    """단기 샘플 데이터에서 Tier 0 학습·영속화, eval_comparison 생성 및 config 파라미터 전파를 검증합니다."""
+    """단기 샘플 데이터에서 config.yaml 자동 로드, Tier 0 학습·영속화 및 config 파라미터 전파를 검증합니다."""
     custom_cfg: dict[str, Any] = {
         "project": {"seed": 42, "version": "0.2.1"},
         "model": {
             "gap_days": 84,
-            "lightgbm": {"n_estimators": 11, "num_leaves": 12, "n_jobs": 2},
-            "random_forest": {
-                "n_estimators": 7,
-                "max_depth": 5,
-                "max_samples": 0.5,
-                "n_jobs": 2,
+            "tier0": {
+                "lightgbm": {
+                    **FAST_TEST_CONFIG["model"]["tier0"]["lightgbm"],
+                    "n_estimators": 11,
+                    "num_leaves": 12,
+                },
+                "random_forest": {
+                    **FAST_TEST_CONFIG["model"]["tier0"]["random_forest"],
+                    "n_estimators": 7,
+                    "max_depth": 5,
+                },
+                "day_ahead": {
+                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
+                    "hidden_dim": 12,
+                    "embedding_dim": 6,
+                    "num_layers": 1,
+                    "dropout": 0.0,
+                    "tune_epochs": 1,
+                    "final_epochs": 2,
+                    "seeds": [42, 43],
+                },
             },
-            "day_ahead": {
-                "hidden_dim": 12,
-                "embedding_dim": 6,
-                "num_layers": 1,
-                "dropout": 0.0,
-                "tune_epochs": 1,
-                "final_epochs": 2,
-                "batch_size": 32,
-                "seeds": [42, 43],
-            },
+            "tier1b": FAST_TEST_CONFIG["model"]["tier1b"],
         },
     }
+    yaml_cfg_path = tmp_path / "test_config.yaml"
+    yaml_cfg_path.write_text(yaml.safe_dump(custom_cfg), encoding="utf-8")
+    monkeypatch.setattr(pipeline_mod, "DEFAULT_CONFIG_PATH", yaml_cfg_path)
+
     out_dir = tmp_path / "artifacts_tier0_only"
     res = run_pipeline(
         step="all",
-        config_dict=custom_cfg,
+        config_dict=None,
         output_dir=out_dir,
         features_path=isolated_sample_pipeline,
     )
@@ -196,7 +322,7 @@ def test_run_pipeline_short_sample_trains_tier0_and_propagates_config(
     assert res["promoted"] is True
     assert res["promotion_gate"]["decision"] == "auto_promote"
 
-    # config 파라미터가 실제 모델·매니페스트에 전파되었는지 검증
+    # config.yaml 파라미터가 실제 모델·매니페스트에 전파되었는지 검증
     assert res["models"]["tier0"]["lgbm"].n_estimators == 11
     assert res["models"]["tier0"]["rf"].n_estimators == 7
     assert res["models"]["tier0"]["day_ahead"].arch_config["hidden_dim"] == 12
@@ -220,6 +346,9 @@ def test_run_pipeline_short_sample_trains_tier0_and_propagates_config(
     assert manifest["model_version"].startswith("0.2.1-gapsafe84-")
     assert manifest["tiers"]["tier0"]["available"] is True
     assert manifest["tiers"]["tier0"]["selected_features"] == TIER0_FEATURES
+    assert (
+        manifest["tiers"]["tier0"]["hyperparameters"]["lightgbm"]["n_estimators"] == 11
+    )
     assert manifest["tiers"]["tier1b"]["available"] is False
 
     eval_comp = json.loads(
@@ -253,6 +382,14 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
     assert res["tier1b_available"] is True
     assert res["promoted"] is True
 
+    # Tier 0 vs Tier 1b 별도 하이퍼파라미터 격리 전파 검증
+    assert res["models"]["tier0"]["lgbm"].n_estimators == 12
+    assert res["models"]["tier1b"]["lgbm"].n_estimators == 17
+    assert res["models"]["tier0"]["rf"].n_estimators == 8
+    assert res["models"]["tier1b"]["rf"].n_estimators == 11
+    assert res["models"]["tier0"]["day_ahead"].arch_config["hidden_dim"] == 12
+    assert res["models"]["tier1b"]["day_ahead"].arch_config["hidden_dim"] == 16
+
     ckpt_dir = out_dir / "checkpoints"
     paths = get_checkpoint_paths(ckpt_dir)
     for k in paths:
@@ -271,7 +408,15 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
     )
     assert manifest["tiers"]["tier1b"]["available"] is True
     assert manifest["tiers"]["tier1b"]["selected_features"] == TIER1B_FEATURES
+    assert (
+        manifest["tiers"]["tier1b"]["hyperparameters"]
+        == FAST_TEST_CONFIG["model"]["tier1b"]
+    )
     assert manifest["tiers"]["tier0"]["available"] is True
+    assert (
+        manifest["tiers"]["tier0"]["hyperparameters"]
+        == FAST_TEST_CONFIG["model"]["tier0"]
+    )
 
     eval_comp = json.loads(
         (out_dir / "eval_comparison.json").read_text(encoding="utf-8")
@@ -442,10 +587,21 @@ def test_run_pipeline_custom_date_range_and_holdout_isolation(tmp_path: Path):
         **FAST_TEST_CONFIG,
         "model": {
             **FAST_TEST_CONFIG["model"],
-            "day_ahead": {
-                **FAST_TEST_CONFIG["model"]["day_ahead"],
-                "tune_epochs": 1,
-                "final_epochs": 1,
+            "tier0": {
+                **FAST_TEST_CONFIG["model"]["tier0"],
+                "day_ahead": {
+                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
+                    "tune_epochs": 1,
+                    "final_epochs": 1,
+                },
+            },
+            "tier1b": {
+                **FAST_TEST_CONFIG["model"]["tier1b"],
+                "day_ahead": {
+                    **FAST_TEST_CONFIG["model"]["tier1b"]["day_ahead"],
+                    "tune_epochs": 1,
+                    "final_epochs": 1,
+                },
             },
         },
     }
