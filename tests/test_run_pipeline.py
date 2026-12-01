@@ -24,6 +24,7 @@ from busan_metro_congestion.modeling.baseline import (
 from busan_metro_congestion.modeling.predict import (
     OPERATIONAL_FEATURE_SET,
     get_checkpoint_paths,
+    resolve_checkpoint_dir,
 )
 from busan_metro_congestion.preprocess.features import (
     OPERATIONAL_MASTER_COLUMNS,
@@ -509,6 +510,7 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
     assert metrics_saved["models"] == metrics_saved["tiers"]["tier1b"]
 
     # 2-Tier 9개 파일 원자적 교체 순서(model_manifest.json 최후 커밋) 및 Tier 1b 저장 실패 롤백 검증
+    active_ckpt_dir = resolve_checkpoint_dir(ckpt_dir)
     stn_enc = StationTargetEncoder.load_mapping(paths["target_encoder"])
     prof_enc = StationProfileEncoder.load_mapping(paths["profile_encoder"])
     replaced_targets: list[str] = []
@@ -520,7 +522,7 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
 
     monkeypatch.setattr(pipeline_mod.os, "replace", _spy_replace)
     _save_checkpoints_atomic(
-        ckpt_dir=ckpt_dir,
+        ckpt_dir=active_ckpt_dir,
         target_encoder=stn_enc,
         profile_encoder=prof_enc,
         tier0_lgb=res["models"]["tier0"]["lgbm"],
@@ -543,7 +545,7 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
 
     with pytest.raises(OSError, match="simulated tier1b save failure"):
         _save_checkpoints_atomic(
-            ckpt_dir=ckpt_dir,
+            ckpt_dir=active_ckpt_dir,
             target_encoder=stn_enc,
             profile_encoder=prof_enc,
             tier0_lgb=res["models"]["tier0"]["lgbm"],
@@ -556,7 +558,7 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
         )
     for k, b in orig_bytes.items():
         assert paths[k].read_bytes() == b
-    assert list(ckpt_dir.glob("*.tmp*")) == []
+    assert list(active_ckpt_dir.glob("*.tmp*")) == []
 
 
 def test_run_pipeline_promotion_gate_all_enforcement_branches(
@@ -585,7 +587,7 @@ def test_run_pipeline_promotion_gate_all_enforcement_branches(
         features_path=isolated_sample_pipeline,
     )
     ckpt_dir = out_dir / "checkpoints"
-    manifest_path = ckpt_dir / "model_manifest.json"
+    manifest_path = get_checkpoint_paths(ckpt_dir)["manifest"]
     metrics_path = out_dir / "metrics.json"
     eval_comp_path = out_dir / "eval_comparison.json"
 
@@ -735,7 +737,9 @@ def test_run_pipeline_custom_date_range_and_holdout_isolation(tmp_path: Path):
         test_start="2025-06-01",
     )
     manifest = json.loads(
-        (out_clean / "checkpoints" / "model_manifest.json").read_text(encoding="utf-8")
+        get_checkpoint_paths(out_clean / "checkpoints")["manifest"].read_text(
+            encoding="utf-8"
+        )
     )
     expected_ho_train_rows = len(
         df_3y.filter(
@@ -778,7 +782,7 @@ def test_run_pipeline_custom_date_range_and_holdout_isolation(tmp_path: Path):
         val_start="2024-06-01",
     )
     manifest_no_test = json.loads(
-        (out_no_test / "checkpoints" / "model_manifest.json").read_text(
+        get_checkpoint_paths(out_no_test / "checkpoints")["manifest"].read_text(
             encoding="utf-8"
         )
     )

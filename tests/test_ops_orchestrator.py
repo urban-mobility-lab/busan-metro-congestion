@@ -26,8 +26,12 @@ import yaml
 import scripts.run_ops_pipeline as ops_cli
 from busan_metro_congestion.config import PROJECT_ROOT
 from busan_metro_congestion.modeling.predict import (
+    ACTIVE_CHECKPOINT_POINTER,
+    allocate_run_dir,
     atomic_write_json,
     get_checkpoint_paths,
+    load_inference_artifacts,
+    resolve_checkpoint_dir,
     run_batch_inference,
 )
 from busan_metro_congestion.ops.agent import OpsAgentSupervisor
@@ -169,15 +173,26 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
             staging_dir=stg_dir,
             checkpoint_dir=ckpt_dir,
             metrics_path=metrics_path,
+            run_date=date(2026, 12, 2),
         )
     assert res["promoted"] is True
-    # 체크포인트 파일 중 model_manifest.json이 마지막(metrics.json 원자 저장 제외)에 커밋됨을 검증
-    ckpt_replaces = [n for n in replaced_order if n != "metrics.json"]
+    assert res["run_date"] == "2026-12-02"
+    assert res["run_index"] == 1
+    assert Path(res["checkpoint_dir"]) == ckpt_dir / "2026-12-02" / "run_001"
+    # 체크포인트 파일 중 model_manifest.json이 마지막에 커밋된 뒤 active_checkpoint.json 포인터가 원자 교체됨을 검증
+    ckpt_replaces = [
+        n
+        for n in replaced_order
+        if n not in ("metrics.json", ACTIVE_CHECKPOINT_POINTER)
+    ]
     assert ckpt_replaces[-1] == "model_manifest.json"
+    assert replaced_order.index("model_manifest.json") < replaced_order.index(
+        ACTIVE_CHECKPOINT_POINTER
+    )
     assert (
-        json.loads((ckpt_dir / "model_manifest.json").read_text(encoding="utf-8"))[
-            "model_version"
-        ]
+        json.loads(
+            get_checkpoint_paths(ckpt_dir)["manifest"].read_text(encoding="utf-8")
+        )["model_version"]
         == "0.2.0-gz-pass"
     )
     assert (
@@ -205,9 +220,9 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
             metrics_path=metrics_path,
         )
     assert (
-        json.loads((ckpt_dir / "model_manifest.json").read_text(encoding="utf-8"))[
-            "model_version"
-        ]
+        json.loads(
+            get_checkpoint_paths(ckpt_dir)["manifest"].read_text(encoding="utf-8")
+        )["model_version"]
         == "0.2.0-gz-pass"
     )
 
@@ -235,9 +250,9 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
             metrics_path=metrics_path,
         )
     assert (
-        json.loads((ckpt_dir / "model_manifest.json").read_text(encoding="utf-8"))[
-            "model_version"
-        ]
+        json.loads(
+            get_checkpoint_paths(ckpt_dir)["manifest"].read_text(encoding="utf-8")
+        )["model_version"]
         == "0.2.0-gz-pass"
     )
 
@@ -281,7 +296,7 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
             metrics_path=metrics_path,
         )
 
-    # 6) 복사 중 예외 발생 시 .tmp 임시 파일 정리 및 기존 Champion 보존
+    # 6) 복사 중 예외 발생 시 .tmp 임시 파일·부분 시행 폴더 정리 및 기존 Champion 보존
     _create_fake_staging(stg_dir, model_version="0.2.0-io-fail")
     copy_calls = {"n": 0}
     real_copyfile = shutil.copyfile
@@ -298,13 +313,15 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
                 staging_dir=stg_dir,
                 checkpoint_dir=ckpt_dir,
                 metrics_path=metrics_path,
+                run_date=date(2026, 12, 2),
             )
-    leftover_tmps = list(ckpt_dir.glob("*.tmp*"))
+    leftover_tmps = list(ckpt_dir.rglob("*.tmp*"))
     assert leftover_tmps == []
+    assert not (ckpt_dir / "2026-12-02" / "run_002").exists()
     assert (
-        json.loads((ckpt_dir / "model_manifest.json").read_text(encoding="utf-8"))[
-            "model_version"
-        ]
+        json.loads(
+            get_checkpoint_paths(ckpt_dir)["manifest"].read_text(encoding="utf-8")
+        )["model_version"]
         == "0.2.0-gz-pass"
     )
 
@@ -371,10 +388,15 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
         )
     assert res2["promoted"] is True
     assert res2["comparison_mode"] == "same_window_reval"
+    assert res2["matched_train_cutoff"] == "2025-01-30"
+    assert Path(res2["checkpoint_dir"]) != Path(res1["checkpoint_dir"])
+    assert Path(res1["checkpoint_dir"]).exists()
+    assert Path(res2["checkpoint_dir"]).exists()
     eval_comp = json.loads(
         (out_dir / "eval_comparison.json").read_text(encoding="utf-8")
     )
     assert eval_comp["comparison_mode"] == "same_window_reval"
+    assert eval_comp["matched_train_cutoff"] == "2025-01-30"
     assert eval_comp["champion_model_version"] == res1["model_version"]
     assert eval_comp["champion_diagnostics"] is not None
     assert eval_comp["challenger_comparison_diagnostics"] is not None
@@ -382,8 +404,11 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
 
     # 3차 실행: 동일 기간(f2) 재학습 -> Champion 학습 말일 이후 미관측 행 0건
     # -> 인샘플 누출 방지를 위해 반드시 stored_metrics_fallback으로 전환되어야 함
-    # + 강제 gray_zone 판정 시 production 보존 + checkpoints_staging에 SHA-256 매니페스트 저장
-    orig_manifest = (out_dir / "checkpoints" / "model_manifest.json").read_bytes()
+    # + 강제 gray_zone 판정 시 production 보존 + checkpoints_staging/YYYY-MM-DD/run_NNN에 SHA-256 매니페스트 저장
+    orig_active_dir = resolve_checkpoint_dir(out_dir / "checkpoints")
+    orig_manifest = get_checkpoint_paths(out_dir / "checkpoints")[
+        "manifest"
+    ].read_bytes()
     with patch(
         "busan_metro_congestion.run_pipeline.evaluate_promotion_gate",
         return_value={
@@ -404,12 +429,16 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
     assert res3["comparison_mode"] == "stored_metrics_fallback"
     assert res3["promoted"] is False
     assert res3["staged"] is True
+    assert resolve_checkpoint_dir(out_dir / "checkpoints") == orig_active_dir
     assert (
-        out_dir / "checkpoints" / "model_manifest.json"
-    ).read_bytes() == orig_manifest
-    assert (stg_dir / "staging_manifest.json").exists()
+        get_checkpoint_paths(out_dir / "checkpoints")["manifest"].read_bytes()
+        == orig_manifest
+    )
+    assert res3["staging_manifest_path"] is not None
+    assert Path(res3["staging_manifest_path"]).exists()
+    assert (stg_dir / "latest_staging.json").exists()
 
-    # 스테이징에서 운영 체크포인트로 원자적 승격
+    # 스테이징 루트(latest_staging.json 경유)에서 운영 체크포인트로 원자적 승격
     promo = promote_staged_checkpoints(
         staging_dir=stg_dir,
         checkpoint_dir=out_dir / "checkpoints",
@@ -417,9 +446,12 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
     )
     assert promo["promoted"] is True
     assert promo["model_version"] == res3["model_version"]
+    assert not (stg_dir / "latest_staging.json").exists()
 
     # 4차 실행: 실제 run_pipeline에서 hard_reject 판정 -> Champion 체크포인트 보존 + 스테이징 미생성
-    champ_before_reject = (out_dir / "checkpoints" / "model_manifest.json").read_bytes()
+    champ_before_reject = get_checkpoint_paths(out_dir / "checkpoints")[
+        "manifest"
+    ].read_bytes()
     with patch(
         "busan_metro_congestion.run_pipeline.evaluate_promotion_gate",
         return_value={
@@ -439,12 +471,13 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
         )
     assert res4["promoted"] is False
     assert res4["staged"] is False
-    assert not (stg_dir / "staging_manifest.json").exists()
+    assert not (stg_dir / "latest_staging.json").exists()
     assert (
-        out_dir / "checkpoints" / "model_manifest.json"
-    ).read_bytes() == champ_before_reject
+        get_checkpoint_paths(out_dir / "checkpoints")["manifest"].read_bytes()
+        == champ_before_reject
+    )
 
-    # 5) 배치 추론 archive_dir 스냅샷 원자 저장 및 archive_dir=None 계약 검증
+    # 5) 배치 추론 archive_dir 날짜·시행별 스냅샷 원자 저장(run_001 -> run_002) 및 archive_dir=None 계약 검증
     pred_out = tmp_path / "predictions" / "predictions.parquet"
     archive_dir = tmp_path / "predictions" / "history"
     stn_master = tmp_path / "ref" / "station_master.parquet"
@@ -469,10 +502,30 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
         station_master_path=stn_master,
         seed=42,
     )
-    expected_snap = archive_dir / "predictions_2025-03-02.parquet"
+    expected_snap = (
+        archive_dir / "2025-03-02" / "run_001" / "predictions_2025-03-02.parquet"
+    )
     assert pred_with_archive["archive_path"] == str(expected_snap)
     assert expected_snap.exists()
     assert len(pl.read_parquet(expected_snap)) == pred_with_archive["row_count"]
+
+    pred_with_archive_2 = run_batch_inference(
+        start_date=date(2025, 3, 2),
+        days=2,
+        track="fast",
+        tier="tier0",
+        checkpoint_dir=out_dir / "checkpoints",
+        output_path=pred_out,
+        archive_dir=archive_dir,
+        history_path=f2,
+        station_master_path=stn_master,
+        seed=42,
+    )
+    expected_snap_2 = (
+        archive_dir / "2025-03-02" / "run_002" / "predictions_2025-03-02.parquet"
+    )
+    assert pred_with_archive_2["archive_path"] == str(expected_snap_2)
+    assert expected_snap.exists() and expected_snap_2.exists()
 
     pred_no_archive = run_batch_inference(
         start_date=date(2025, 3, 2),
@@ -489,7 +542,7 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
     assert pred_no_archive["archive_path"] is None
 
     # 6) Champion 체크포인트 손상 시 예외 전파 없이 stored_metrics_fallback으로 복구
-    (out_dir / "checkpoints" / "model_manifest.json").write_text(
+    get_checkpoint_paths(out_dir / "checkpoints")["manifest"].write_text(
         "{corrupted-json", encoding="utf-8"
     )
     res_corrupt_champ = run_pipeline(
@@ -674,7 +727,9 @@ def test_orchestrator_gray_zone_agent_promote_hold_and_human_review(
     assert res_p["action"] == "gray_zone_agent_promoted"
     assert (
         json.loads(
-            (cfg.checkpoint_dir / "model_manifest.json").read_text(encoding="utf-8")
+            get_checkpoint_paths(cfg.checkpoint_dir)["manifest"].read_text(
+                encoding="utf-8"
+            )
         )["model_version"]
         == "0.2.0-gz-ai"
     )
@@ -703,7 +758,9 @@ def test_orchestrator_gray_zone_agent_promote_hold_and_human_review(
     assert "0.2.0-gz-hold" in hold_backend.calls[0]["messages"][1]["content"]
     assert (
         json.loads(
-            (cfg.checkpoint_dir / "model_manifest.json").read_text(encoding="utf-8")
+            get_checkpoint_paths(cfg.checkpoint_dir)["manifest"].read_text(
+                encoding="utf-8"
+            )
         )["model_version"]
         == "0.2.0-gz-ai"
     )
@@ -722,7 +779,9 @@ def test_orchestrator_gray_zone_agent_promote_hold_and_human_review(
     assert res_fb["action"] == "gray_zone_needs_human_review"
     assert (
         json.loads(
-            (cfg.checkpoint_dir / "model_manifest.json").read_text(encoding="utf-8")
+            get_checkpoint_paths(cfg.checkpoint_dir)["manifest"].read_text(
+                encoding="utf-8"
+            )
         )["model_version"]
         == "0.2.0-gz-ai"
     )
@@ -1319,6 +1378,7 @@ def test_ops_cli_contracts_fail_on_blocked_and_workflow_parser_compatibility(
                 if "run_ops_pipeline.py" not in script:
                     continue
                 script = re.sub(r"\$\{\{[^}]*\|\|\s*([^\s}]+)\s*\}\}", r"\1", script)
+                script = re.sub(r"\$\{\{[^}]*\}\}", "0", script)
                 args_tokens: list[str] = []
                 for line in script.splitlines():
                     line = line.strip()
@@ -1350,12 +1410,21 @@ def test_ops_cli_contracts_fail_on_blocked_and_workflow_parser_compatibility(
     assert parsed_by_command["batch-predict"].fail_on_blocked is True
     assert parsed_by_command["batch-predict"].days == 14
     assert parsed_by_command["unlock-gpu"].unload_ollama is True
+    assert parsed_by_command["unlock-gpu"].expected_owner == "gha-run-0"
 
-    # refresh-predictions(workflow_call) 재귀 데드락 방지: batch-predict는 workflow_call 트리거와 분기된 concurrency를 가져야 함
+    # refresh-predictions(workflow_call) 재귀 데드락 방지 + self-hosted clean: false 데이터 보존 계약
     pred_on = pred_wf.get("on", pred_wf.get(True))
     assert "workflow_call" in pred_on
     assert sync_wf["jobs"]["refresh-predictions"]["uses"].endswith("batch-predict.yml")
-    assert "workflow_call" in pred_wf["concurrency"]["group"]
+    # 재사용 호출 시 github.event_name은 호출자 이벤트이므로 이를 분기 조건으로 쓰면 중첩 분기가 동작하지 않는다
+    pred_group = pred_wf["concurrency"]["group"]
+    sync_group = sync_wf["concurrency"]["group"]
+    assert "github.event_name" not in pred_group
+    assert f"github.workflow == '{pred_wf['name']}'" in pred_group
+    assert f"'{sync_group}'" in pred_group
+    assert "busan-metro-ops-nested-" in pred_group
+    assert sync_wf["jobs"]["sync-and-train"]["steps"][0]["with"]["clean"] is False
+    assert pred_wf["jobs"]["batch-predict"]["steps"][0]["with"]["clean"] is False
 
 
 def test_orchestrator_hard_reject_blocks_promotion_and_preserves_champion(
@@ -1700,3 +1769,219 @@ def test_tier1b_champion_same_window_reval_and_run_pipeline_cli_flags(
     )
     assert eval_comp["champion_evaluated_tier"] == "tier1b"
     assert eval_comp["comparison_date_range"]["row_count"] >= 24
+
+
+def test_date_run_dir_structure_preprocess_ordering_dry_run_and_cross_workflow_cooldown(
+    tmp_path: Path,
+) -> None:
+    """날짜·시행별 폴더 구조, 경로 해석 보안, 전처리 선행 DAG, dry-run 비오염,
+    워크플로우 간 쿨다운 격리 및 결정론적 일시 오류 1회 재시도를 통합 검증한다.
+    """
+    # 1) allocate_run_dir 순번 증가 + resolve_checkpoint_dir 경로 이탈 차단
+    root = tmp_path / "alloc"
+    d1, ds1, idx1 = allocate_run_dir(root, run_date=date(2026, 12, 2))
+    d2, ds2, idx2 = allocate_run_dir(root, run_date=date(2026, 12, 2))
+    d3, ds3, idx3 = allocate_run_dir(root, run_date=date(2026, 12, 3))
+    assert (d1, ds1, idx1) == (root / "2026-12-02" / "run_001", "2026-12-02", 1)
+    assert (d2, ds2, idx2) == (root / "2026-12-02" / "run_002", "2026-12-02", 2)
+    assert (d3, ds3, idx3) == (root / "2026-12-03" / "run_001", "2026-12-03", 1)
+
+    bad_ptr_root = tmp_path / "bad_ckpt_root"
+    bad_ptr_root.mkdir()
+    atomic_write_json(
+        {"active_dir": "../../etc"}, bad_ptr_root / ACTIVE_CHECKPOINT_POINTER
+    )
+    with pytest.raises(ValueError, match="루트 디렉터리 외부"):
+        resolve_checkpoint_dir(bad_ptr_root)
+
+    # 2) Step 1.5 전처리가 Step 2 건강검진보다 선행되어 신규 오염 데이터가 학습 전에 BLOCKED 격리됨
+    cfg_pre = _make_ops_config(tmp_path / "pre_order", with_features=True)
+    reporter_pre = OpsReporter(reports_dir=cfg_pre.ops_dir / "reports")
+    order: list[str] = []
+
+    def _corrupting_preprocess() -> None:
+        order.append("preprocess")
+        corrupted = pl.read_parquet(cfg_pre.features_path).with_columns(
+            pl.when((pl.col("station_id") == 101) & (pl.col("hour") == 1))
+            .then(pl.lit(-99.0, dtype=pl.Float32))
+            .otherwise(pl.col(TARGET_COL))
+            .alias(TARGET_COL)
+        )
+        corrupted.write_parquet(cfg_pre.features_path)
+
+    orch_pre = OpsOrchestrator(
+        config=cfg_pre,
+        sync_fn=lambda **kw: (
+            order.append("sync")
+            or {"status": "ok", "subway_changed": True, "gap_days": 3}
+        ),
+        preprocess_fn=_corrupting_preprocess,
+        train_fn=lambda **kw: order.append("train") or {},
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter_pre),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_pre = orch_pre.run_sync_and_train()
+    assert order == ["sync", "preprocess"]
+    assert res_pre["ops_state"] == OPS_STATE_BLOCKED
+    assert res_pre["action"] == "data_validation_blocked_champion_preserved"
+    assert (
+        Path(res_pre["run_dir"]) == cfg_pre.ops_dir / "runs" / "2026-10-20" / "run_001"
+    )
+    assert (Path(res_pre["run_dir"]) / "ops_run_manifest.json").exists()
+
+    # 3) dry_run=True는 기존 운영 매니페스트(health_drift_report, ops_run_manifest, ops_state)를 덮어쓰지 않음
+    orig_manifest_bytes = (cfg_pre.ops_dir / "ops_run_manifest.json").read_bytes()
+    orig_health_bytes = (cfg_pre.ops_dir / "health_drift_report.json").read_bytes()
+    orig_state_bytes = (cfg_pre.ops_dir / "ops_state.json").read_bytes()
+    res_dry = orch_pre.run_sync_and_train(dry_run=True)
+    assert res_dry["run_manifest_path"] is None
+    assert (
+        cfg_pre.ops_dir / "ops_run_manifest.json"
+    ).read_bytes() == orig_manifest_bytes
+    assert (
+        cfg_pre.ops_dir / "health_drift_report.json"
+    ).read_bytes() == orig_health_bytes
+    assert (cfg_pre.ops_dir / "ops_state.json").read_bytes() == orig_state_bytes
+    assert not (cfg_pre.ops_dir / "runs" / "2026-10-20" / "run_002").exists()
+
+    # 4) 워크플로우 간 쿨다운·degraded_since 격리:
+    # sync_and_train DEGRADED 진입 -> batch_predict NORMAL/BLOCKED 발생 -> 다음날 sync_and_train DEGRADED 7일 쿨다운 유지
+    cfg_iso = _make_ops_config(tmp_path / "iso_wf", with_features=True)
+    reporter_iso = OpsReporter(reports_dir=cfg_iso.ops_dir / "reports")
+    t_day1 = datetime(2027, 1, 10, 1, 0, tzinfo=timezone.utc)
+
+    def _run_degraded(ts: datetime) -> dict[str, Any]:
+        orch = OpsOrchestrator(
+            config=cfg_iso,
+            sync_fn=lambda **kw: {
+                "status": "ok",
+                "subway_changed": False,
+                "gap_days": 95,
+            },
+            supervisor=OpsAgentSupervisor(backend=None, reporter=reporter_iso),
+            now_provider=lambda: ts,
+            today_provider=lambda: ts.date(),
+        )
+        return orch.run_sync_and_train()
+
+    r_deg1 = _run_degraded(t_day1)
+    assert r_deg1["ops_state"] == OPS_STATE_DEGRADED
+    assert r_deg1["agent"]["escalated"] is True
+    degraded_since_d1 = OpsStateStore(cfg_iso.ops_dir / "ops_state.json").load()[
+        "degraded_since"
+    ]
+    assert degraded_since_d1 is not None
+
+    # 4시간 뒤 batch_predict 정상 실행 -> sync_and_train의 degraded_since가 초기화되지 않아야 함
+    orch_pred_ok = OpsOrchestrator(
+        config=cfg_iso,
+        predict_fn=lambda **kw: {
+            "status": "ok",
+            "row_count": 37632,
+            "fallback_ratio": 0.0,
+            "max_gap_days": 10,
+            "gap_days_limit": 77,
+        },
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter_iso),
+        now_provider=lambda: t_day1 + timedelta(hours=4),
+        today_provider=lambda: t_day1.date(),
+    )
+    res_pok = orch_pred_ok.run_batch_predict(days=14)
+    assert res_pok["ops_state"] == OPS_STATE_NORMAL
+    assert (
+        OpsStateStore(cfg_iso.ops_dir / "ops_state.json").load()["degraded_since"]
+        == degraded_since_d1
+    )
+
+    # 같은 날 batch_predict 일시 실패(BLOCKED 에스컬레이션) 후에도 다음날 sync_and_train DEGRADED 7일 쿨다운이 깨지지 않아야 함
+    orch_pred_fail = OpsOrchestrator(
+        config=cfg_iso,
+        predict_fn=lambda **kw: (_ for _ in ()).throw(RuntimeError("io error")),
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter_iso),
+        now_provider=lambda: t_day1 + timedelta(hours=6),
+        today_provider=lambda: t_day1.date(),
+    )
+    res_pfail = orch_pred_fail.run_batch_predict(days=14)
+    assert res_pfail["ops_state"] == OPS_STATE_BLOCKED
+    assert res_pfail["agent"]["escalated"] is True
+
+    r_deg2 = _run_degraded(t_day1 + timedelta(days=1))
+    assert r_deg2["ops_state"] == OPS_STATE_DEGRADED
+    assert r_deg2["agent"]["escalated"] is False
+    assert r_deg2["agent"]["escalation_suppressed"] is True
+
+    # 5) backend=None(결정론적 모드)에서도 일시 동기화 오류 1회 재시도 성공 시 장애 로그·Webhook 미발송
+    cfg_det = _make_ops_config(tmp_path / "det_retry", with_features=True)
+    wh_calls: list[dict[str, Any]] = []
+
+    class _SpyChannel:
+        channel_name = "spy"
+
+        def notify(self, event: dict[str, Any]) -> dict[str, Any]:
+            wh_calls.append(event)
+            return {"channel": "spy", "sent": True, "skipped": False, "error": None}
+
+    rep_det = OpsReporter(
+        reports_dir=cfg_det.ops_dir / "reports",
+        notification_channels=[_SpyChannel()],
+    )
+    attempts = {"n": 0}
+
+    def _transient_once(**kw: Any) -> dict[str, Any]:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TimeoutError("odcloud 504 transient")
+        return {"status": "ok", "subway_changed": False, "gap_days": 5}
+
+    orch_det = OpsOrchestrator(
+        config=cfg_det,
+        sync_fn=_transient_once,
+        supervisor=OpsAgentSupervisor(backend=None, reporter=rep_det),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_det = orch_det.run_sync_and_train()
+    assert attempts["n"] == 2
+    assert res_det["ops_state"] == OPS_STATE_NORMAL
+    assert wh_calls == []
+    assert not rep_det.incident_log_path.exists()
+
+    # 6) 직접 시행 폴더 경로와 체크포인트 루트 경로 모두 load_inference_artifacts가 정상 동작하는지 검증
+    fast_cfg = {
+        **FAST_TEST_CONFIG,
+        "model": {
+            **FAST_TEST_CONFIG["model"],
+            "tier0": {
+                **FAST_TEST_CONFIG["model"]["tier0"],
+                "day_ahead": {
+                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
+                    "tune_epochs": 1,
+                    "final_epochs": 1,
+                },
+            },
+        },
+    }
+    f_mini = tmp_path / "mini.parquet"
+    make_synthetic_operational_df(
+        date(2025, 1, 1), days=30, stations=(101,)
+    ).write_parquet(f_mini)
+    out_v = tmp_path / "versioned_ckpt"
+    r_v1 = run_pipeline(
+        step="train_eval",
+        config_dict=fast_cfg,
+        output_dir=out_v,
+        features_path=f_mini,
+    )
+    r_v2 = run_pipeline(
+        step="train_eval",
+        config_dict=fast_cfg,
+        output_dir=out_v,
+        features_path=f_mini,
+    )
+    assert Path(r_v1["checkpoint_dir"]).name == "run_001"
+    assert Path(r_v2["checkpoint_dir"]).name == "run_002"
+    assert Path(r_v1["run_dir"]).name == "run_001"
+    assert Path(r_v2["run_dir"]).name == "run_002"
+    loaded_active = load_inference_artifacts(out_v / "checkpoints", track="fast")
+    loaded_v1 = load_inference_artifacts(r_v1["checkpoint_dir"], track="fast")
+    assert loaded_active.model_version == r_v2["model_version"]
+    assert loaded_v1.model_version == r_v1["model_version"]

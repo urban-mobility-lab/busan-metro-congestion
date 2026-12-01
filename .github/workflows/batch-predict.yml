@@ -39,8 +39,10 @@ on:
         type: boolean
         default: false
 
+# 재사용 호출 시 github 컨텍스트(event_name·workflow)는 호출자 기준으로 평가되므로,
+# 호출자 워크플로우명으로 중첩 실행을 식별해 호출자와 같은 그룹을 잡는 데드락을 차단한다.
 concurrency:
-  group: ${{ github.event_name == 'workflow_call' && format('busan-metro-ops-nested-{0}', github.run_id) || 'busan-metro-ops-pipeline' }}
+  group: ${{ github.workflow == 'Operational Batch Predict' && 'busan-metro-ops-pipeline' || format('busan-metro-ops-nested-{0}', github.run_id) }}
   cancel-in-progress: false
 
 permissions:
@@ -55,6 +57,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: false
 
       - name: Sync Python environment (uv)
         run: uv sync --locked

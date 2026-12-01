@@ -174,7 +174,7 @@ class AgentBackendUnavailableError(RuntimeError):
 
 
 class AgentBackend(Protocol):
-    """교체 가능한 MLOps AI Agent 백엔드 프로토콜 (Ollama / 향후 외부 API 확장용)."""
+    """교체 가능한 MLOps AI Agent 백엔드 프로토콜 (Ollama 및 외부 API 백엔드 추상화)."""
 
     backend_name: str
     model_name: str
@@ -516,11 +516,15 @@ class AllowlistedToolExecutor:
             if isinstance(raw_labels, list)
             else ["area:ops"]
         )
+        create_issue = self._ctx.escalation_allowed or self._ctx.event_type in (
+            "auto_promote",
+            "gray_zone",
+        )
         report = self._reporter.publish_report(
             title=title,
             markdown_body=markdown_body,
             labels=labels,
-            create_github_issue=True,
+            create_github_issue=create_issue,
         )
         self._outcome.reports.append(report)
         self._outcome.tool_traces.append(
@@ -718,6 +722,16 @@ class OpsAgentSupervisor:
         outcome.used_fallback = True
         if not outcome.error:
             outcome.error = reason
+        if (
+            ctx.event_type == "blocked"
+            and ctx.retry_eligible
+            and not outcome.retry_requested
+        ):
+            outcome.retry_requested = True
+            outcome.retry_reason = f"일시적 오류 감지 및 AI 백엔드 폴백({reason})으로 1회 지연 재시도를 실행합니다."
+            outcome.summary = outcome.retry_reason
+            return outcome
+
         if ctx.event_type == "gray_zone" and outcome.promotion_decision is None:
             outcome.promotion_decision = "needs_human_review"
             outcome.promotion_rationale = f"AI Agent 응답 불가({reason})로 안전 폴백: 현행 Champion 유지 및 수동 검토 요청"
@@ -761,6 +775,8 @@ class OpsAgentSupervisor:
         self, ctx: AgentContext, outcome: AgentOutcome
     ) -> None:
         if ctx.event_type not in INCIDENT_LOG_EVENTS:
+            return
+        if outcome.retry_requested:
             return
         if outcome.incident_log_path is not None:
             return

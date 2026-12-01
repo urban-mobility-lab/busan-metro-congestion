@@ -216,6 +216,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="락 해제와 함께 Ollama keep_alive=0 언로드 실행",
     )
+    unlock_cmd.add_argument(
+        "--expected-owner",
+        type=str,
+        default=None,
+        help="지정 시 해당 owner 또는 run_id가 점유한 락만 해제(타 프로세스 락 보호)",
+    )
 
     return parser
 
@@ -279,7 +285,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = build_parser().parse_args(argv)
 
     if args.command == "unlock-gpu":
-        removed = force_release_gpu_lock(args.gpu_lock_path)
+        removed = force_release_gpu_lock(
+            args.gpu_lock_path,
+            expected_owner=args.expected_owner,
+        )
         unload_res = (
             unload_ollama_model(
                 base_url=args.ollama_base_url,
@@ -291,6 +300,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         result: dict[str, Any] = {
             "command": "unlock-gpu",
             "lock_removed": removed,
+            "expected_owner": args.expected_owner,
             "ollama_unload": unload_res,
         }
         if args.json_summary:
@@ -337,15 +347,25 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 dry_run=dry_run,
             )
 
+        def _preprocess_wrapper() -> dict[str, Any]:
+            return run_pipeline(
+                mode="train",
+                step="preprocess",
+                config_dict=cfg,
+                features_path=ops_cfg.features_path,
+            )
+
         def _train_wrapper(
             *,
             enforce_promotion_gate: bool,
             staging_dir: Path,
         ) -> dict[str, Any]:
+            train_step = "train_eval" if ops_cfg.features_path.exists() else "all"
             return run_pipeline(
                 mode="train",
-                step="all",
+                step=train_step,
                 config_dict=cfg,
+                features_path=ops_cfg.features_path,
                 staging_dir=staging_dir,
                 enforce_promotion_gate=enforce_promotion_gate,
             )
@@ -356,6 +376,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         orchestrator = OpsOrchestrator(
             config=ops_cfg,
             sync_fn=_sync_wrapper,
+            preprocess_fn=_preprocess_wrapper,
             train_fn=_train_wrapper,
             predict_fn=_predict_wrapper,
             supervisor=supervisor,

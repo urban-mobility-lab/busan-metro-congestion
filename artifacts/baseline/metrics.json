@@ -1,1 +1,149 @@
-{}
+{
+  "model_version": "0.2.0-gapsafe77-20261201T075143Z",
+  "feature_set": "operational_gap_safe_2tier",
+  "gap_days": 77,
+  "primary_tier": "tier1b",
+  "promotion_gate": {
+    "decision": "auto_promote",
+    "hard_guardrail_passed": true,
+    "reasons": [
+      "RMSE(208.90 -> 122.51)와 Peak MAE(150.91 -> 62.82)가 모두 개선 또는 유지되었습니다."
+    ],
+    "deltas": {
+      "rmse": -86.3901,
+      "mae": -53.2003,
+      "peak_mae": -88.0909,
+      "wape": -7.9463,
+      "r2": 0.0375,
+      "pearson_r": 0.0151
+    }
+  },
+  "tiers": {
+    "tier0": {
+      "lightgbm": {
+        "mae": 61.6844,
+        "rmse": 141.8592,
+        "r2": 0.9737,
+        "pearson_r": 0.9895,
+        "wape": 9.2136,
+        "peak_mae": 74.6816
+      },
+      "random_forest": {
+        "mae": 61.0127,
+        "rmse": 142.9054,
+        "r2": 0.9733,
+        "pearson_r": 0.9896,
+        "wape": 9.1133,
+        "peak_mae": 73.5598
+      },
+      "day_ahead_lstm": {
+        "mae": 62.1321,
+        "rmse": 143.8228,
+        "r2": 0.9729,
+        "pearson_r": 0.9893,
+        "wape": 9.2805,
+        "peak_mae": 75.0654
+      },
+      "fast_track_ensemble": {
+        "mae": 60.8941,
+        "rmse": 141.2784,
+        "r2": 0.9739,
+        "pearson_r": 0.9897,
+        "wape": 9.0956,
+        "peak_mae": 73.5272
+      },
+      "accurate_track_ensemble": {
+        "mae": 60.8311,
+        "rmse": 141.3353,
+        "r2": 0.9739,
+        "pearson_r": 0.9898,
+        "wape": 9.0861,
+        "peak_mae": 73.4029
+      }
+    },
+    "tier1b": {
+      "lightgbm": {
+        "mae": 53.4247,
+        "rmse": 127.4488,
+        "r2": 0.9788,
+        "pearson_r": 0.99,
+        "wape": 7.9799,
+        "peak_mae": 65.6155
+      },
+      "random_forest": {
+        "mae": 51.9375,
+        "rmse": 125.3206,
+        "r2": 0.9795,
+        "pearson_r": 0.9902,
+        "wape": 7.7577,
+        "peak_mae": 64.424
+      },
+      "day_ahead_lstm": {
+        "mae": 51.9935,
+        "rmse": 123.8563,
+        "r2": 0.9799,
+        "pearson_r": 0.9906,
+        "wape": 7.7661,
+        "peak_mae": 64.2223
+      },
+      "fast_track_ensemble": {
+        "mae": 52.164,
+        "rmse": 125.0833,
+        "r2": 0.9795,
+        "pearson_r": 0.9903,
+        "wape": 7.7916,
+        "peak_mae": 64.1727
+      },
+      "accurate_track_ensemble": {
+        "mae": 51.1095,
+        "rmse": 122.5083,
+        "r2": 0.9804,
+        "pearson_r": 0.9908,
+        "wape": 7.6341,
+        "peak_mae": 62.8163
+      }
+    }
+  },
+  "models": {
+    "lightgbm": {
+      "mae": 53.4247,
+      "rmse": 127.4488,
+      "r2": 0.9788,
+      "pearson_r": 0.99,
+      "wape": 7.9799,
+      "peak_mae": 65.6155
+    },
+    "random_forest": {
+      "mae": 51.9375,
+      "rmse": 125.3206,
+      "r2": 0.9795,
+      "pearson_r": 0.9902,
+      "wape": 7.7577,
+      "peak_mae": 64.424
+    },
+    "day_ahead_lstm": {
+      "mae": 51.9935,
+      "rmse": 123.8563,
+      "r2": 0.9799,
+      "pearson_r": 0.9906,
+      "wape": 7.7661,
+      "peak_mae": 64.2223
+    },
+    "fast_track_ensemble": {
+      "mae": 52.164,
+      "rmse": 125.0833,
+      "r2": 0.9795,
+      "pearson_r": 0.9903,
+      "wape": 7.7916,
+      "peak_mae": 64.1727
+    },
+    "accurate_track_ensemble": {
+      "mae": 51.1095,
+      "rmse": 122.5083,
+      "r2": 0.9804,
+      "pearson_r": 0.9908,
+      "wape": 7.6341,
+      "peak_mae": 62.8163
+    }
+  }
+}

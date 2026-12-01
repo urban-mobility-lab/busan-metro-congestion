@@ -101,26 +101,62 @@ def is_gpu_lock_stale(
     metadata: dict[str, Any] | None,
     *,
     now_utc: datetime | None = None,
+    lock_path: Path | str | None = None,
+    fallback_ttl_seconds: int = DEFAULT_LOCK_TTL_SECONDS,
 ) -> bool:
-    """락 메타데이터의 `expires_at`이 현재 UTC 시각을 지났는지 판별한다."""
-    if not metadata:
-        return False
-    expires_raw = metadata.get("expires_at")
-    if not isinstance(expires_raw, str) or not expires_raw.strip():
-        return False
-    try:
-        expires_at = datetime.fromisoformat(expires_raw)
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return False
+    """락 메타데이터의 `expires_at`(또는 손상·빈 파일 시 mtime+TTL)이 만료되었는지 판별한다."""
     now = now_utc or datetime.now(timezone.utc)
-    return now >= expires_at
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    if metadata:
+        expires_raw = metadata.get("expires_at")
+        if isinstance(expires_raw, str) and expires_raw.strip():
+            try:
+                expires_at = datetime.fromisoformat(expires_raw)
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                return now >= expires_at
+            except ValueError:
+                pass
+
+    if lock_path is not None:
+        target = Path(lock_path)
+        try:
+            mtime_utc = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
+            return now >= (
+                mtime_utc + timedelta(seconds=max(int(fallback_ttl_seconds), 60))
+            )
+        except OSError:
+            return False
+    return False
 
 
-def force_release_gpu_lock(lock_path: Path | str | None = None) -> bool:
-    """수동 복구 또는 CI `if: always()` 정리용으로 GPU 락 파일을 제거한다."""
+def force_release_gpu_lock(
+    lock_path: Path | str | None = None,
+    *,
+    expected_owner: str | None = None,
+) -> bool:
+    """수동 복구 또는 CI `if: always()` 정리용으로 GPU 락 파일을 해제한다.
+
+    `expected_owner`가 지정되면 해당 `owner` 또는 `run_id`가 일치하는 락만 삭제하여
+    타 프로세스의 활성 학습 락을 실수로 제거하는 사고를 차단한다.
+    """
     target = resolve_gpu_lock_path(lock_path)
+    if not target.exists():
+        return False
+    if expected_owner is not None:
+        existing = read_gpu_lock_metadata(target) or {}
+        owner_val = existing.get("owner")
+        run_id_val = existing.get("run_id")
+        if owner_val not in (None, expected_owner) and run_id_val != expected_owner:
+            logger.warning(
+                "타 프로세스가 점유 중인 GPU 락이므로 해제를 건너뜁니다: target=%s, owner=%s, expected=%s",
+                target,
+                owner_val,
+                expected_owner,
+            )
+            return False
     try:
         target.unlink()
         logger.info("GPU 락 파일 강제 해제 완료: %s", target)
@@ -195,7 +231,12 @@ class GpuTrainingLock:
                 break
             except FileExistsError as exc:
                 existing = read_gpu_lock_metadata(self.lock_path)
-                if attempt == 0 and is_gpu_lock_stale(existing, now_utc=now):
+                if attempt == 0 and is_gpu_lock_stale(
+                    existing,
+                    now_utc=now,
+                    lock_path=self.lock_path,
+                    fallback_ttl_seconds=self.ttl_seconds,
+                ):
                     logger.warning(
                         "만료된 스테일 GPU 락을 감지해 정리 후 재시도합니다: %s",
                         existing,

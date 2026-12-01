@@ -48,12 +48,16 @@ from busan_metro_congestion.modeling.day_ahead_net import (
 from busan_metro_congestion.modeling.ensemble import blend_fast_track
 from busan_metro_congestion.modeling.metrics import evaluate_predictions
 from busan_metro_congestion.modeling.predict import (
+    KST,
     OPERATIONAL_FEATURE_SET,
     _predict_with_tier,
+    allocate_run_dir,
     atomic_write_json,
     get_checkpoint_paths,
     load_inference_artifacts,
+    resolve_checkpoint_dir,
     run_batch_inference,
+    write_active_checkpoint_pointer,
 )
 from busan_metro_congestion.modeling.promotion_gate import (
     DEFAULT_MAX_RMSE_DEGRADATION_RATIO,
@@ -152,7 +156,7 @@ def _save_checkpoints_atomic(
     2-Tier 체크포인트·인코더·매니페스트를 임시 파일에 먼저 기록한 뒤
     os.replace()로 원자적 완전 교체합니다 (model_manifest.json을 최후 커밋).
     """
-    paths = get_checkpoint_paths(ckpt_dir)
+    paths = get_checkpoint_paths(ckpt_dir, resolve_active=False)
     staged: list[tuple[Path, Path]] = []
     committed_keys: list[str] = []
 
@@ -510,6 +514,12 @@ def _load_existing_champion_metrics(metrics_file: Path) -> dict[str, float] | No
     return None
 
 
+def _clear_staging_pointer(staging_root: Path) -> None:
+    """이전 gray_zone 스테이징 포인터/레거시 매니페스트를 정리해 구 후보 오승격을 방지합니다."""
+    (staging_root / "latest_staging.json").unlink(missing_ok=True)
+    (staging_root / "staging_manifest.json").unlink(missing_ok=True)
+
+
 def _evaluate_existing_champion(
     ckpt_dir: Path,
     metrics_file: Path,
@@ -517,17 +527,37 @@ def _evaluate_existing_champion(
     eval_raw_df: pl.DataFrame,
     challenger_pred_acc: np.ndarray,
     history_df: pl.DataFrame,
+    *,
+    primary_weights: dict[str, Any] | None = None,
+    primary_lgb_cfg: dict[str, Any] | None = None,
+    primary_rf_cfg: dict[str, Any] | None = None,
+    primary_da_cfg: dict[str, Any] | None = None,
+    gap_days: int = 77,
+    seed: int = 42,
+    custom_range_used: bool = False,
     min_unseen_rows: int = 24,
 ) -> dict[str, Any]:
     """
     기존 Champion 체크포인트의 학습 말일(train_date_range.max_date) 이후 미관측 구간이
-    충분히 존재하면, 해당 미관측 구간에서 Champion과 Challenger를 1:1 공정 재평가한다.
+    충분히 존재하면, 동일 학습 컷오프(`date <= champ_train_max`)와 동일 미관측 평가 구간
+    (`date > champ_train_max`)에서 Champion과 Challenger를 1:1 공정 재평가한다.
     미관측 구간이 부족하면 Champion 인샘플 누출을 막기 위해 metrics.json 기준선으로 폴백한다.
     """
-    manifest_path = get_checkpoint_paths(ckpt_dir)["manifest"]
+    try:
+        resolved_ckpt_dir = resolve_checkpoint_dir(ckpt_dir)
+        manifest_path = get_checkpoint_paths(resolved_ckpt_dir, resolve_active=False)[
+            "manifest"
+        ]
+    except Exception as exc:
+        logger.warning(f"Champion 체크포인트 경로 해석 실패(metrics.json 폴백): {exc}")
+        resolved_ckpt_dir = ckpt_dir
+        manifest_path = ckpt_dir / "model_manifest.json"
+
     if manifest_path.exists() and len(eval_raw_df) > 0:
         try:
-            champ = load_inference_artifacts(checkpoint_dir=ckpt_dir, track="accurate")
+            champ = load_inference_artifacts(
+                checkpoint_dir=resolved_ckpt_dir, track="accurate"
+            )
             champ_max_raw = (champ.manifest.get("train_date_range") or {}).get(
                 "max_date"
             )
@@ -537,24 +567,122 @@ def _evaluate_existing_champion(
                 else None
             )
 
-            eval_with_chal = eval_raw_df.with_columns(
-                pl.Series(
-                    "_challenger_pred",
-                    np.asarray(challenger_pred_acc, dtype=np.float64),
-                )
+            champ_tier = (
+                champ.tier1b
+                if primary_tier == "tier1b" and champ.tier1b is not None
+                else champ.tier0
             )
-            unseen_df = (
-                eval_with_chal.filter(pl.col("date") > champ_train_max)
-                if champ_train_max is not None
-                else pl.DataFrame()
-            )
-            if len(unseen_df) >= min_unseen_rows:
-                champ_tier = (
-                    champ.tier1b
-                    if primary_tier == "tier1b" and champ.tier1b is not None
-                    else champ.tier0
+            unseen_with_chal: pl.DataFrame = pl.DataFrame()
+            reval_train_cutoff: str | None = None
+
+            if (
+                champ_train_max is not None
+                and not custom_range_used
+                and primary_weights is not None
+                and primary_lgb_cfg is not None
+                and primary_rf_cfg is not None
+                and primary_da_cfg is not None
+            ):
+                reval_tr_raw = history_df.filter(pl.col("date") <= champ_train_max)
+                reval_te_raw = history_df.filter(pl.col("date") > champ_train_max)
+                if len(reval_tr_raw) >= 24 and len(reval_te_raw) >= min_unseen_rows:
+                    rv_tr_enc, rv_te_enc, _, _ = _apply_split_encoders(
+                        reval_tr_raw, reval_te_raw, seed=seed
+                    )
+                    assert rv_te_enc is not None
+                    need_t1_rows = (
+                        primary_tier == "tier1b" or champ_tier.tier_name == "tier1b"
+                    )
+                    rv_tr_fit = (
+                        _filter_tier1b_valid_rows(rv_tr_enc)
+                        if primary_tier == "tier1b"
+                        else rv_tr_enc
+                    )
+                    rv_te_fit = (
+                        _filter_tier1b_valid_rows(rv_te_enc)
+                        if need_t1_rows
+                        else rv_te_enc
+                    )
+                    if len(rv_tr_fit) >= 24 and len(rv_te_fit) >= min_unseen_rows:
+                        feat_cols = (
+                            TIER1B_FEATURES
+                            if primary_tier == "tier1b"
+                            else TIER0_FEATURES
+                        )
+                        nn_mode = (
+                            "gap77_yoy" if primary_tier == "tier1b" else "zero_lag"
+                        )
+                        _, _, rv_lgb, rv_rf = _fit_predict_tier_trees(
+                            rv_tr_fit,
+                            rv_te_fit,
+                            feat_cols,
+                            primary_lgb_cfg,
+                            primary_rf_cfg,
+                            seed=seed,
+                            tier_name=primary_tier,
+                        )
+                        assert rv_lgb is not None and rv_rf is not None
+                        fast_w = primary_weights["fast_track"]
+                        acc_w = primary_weights["accurate_track"]
+                        rv_fast = np.clip(
+                            blend_fast_track(
+                                rv_rf,
+                                rv_lgb,
+                                w_rf=float(fast_w["w_rf"]),
+                                w_lgb=float(fast_w["w_lgb"]),
+                            ),
+                            0.0,
+                            None,
+                        )
+                        rv_da_kwargs = _parse_da_cfg(
+                            primary_da_cfg,
+                            seed=seed,
+                            is_tune=False,
+                            section=f"model.{primary_tier}.day_ahead",
+                        )
+                        rv_da = fit_day_ahead_bundle(
+                            rv_tr_fit,
+                            mode=nn_mode,
+                            history_df=reval_tr_raw
+                            if primary_tier == "tier1b"
+                            else None,
+                            gap_days=gap_days,
+                            device=DEVICE,
+                            **rv_da_kwargs,
+                        )
+                        rv_nn = predict_day_ahead_bundle(
+                            rv_da,
+                            rv_te_fit,
+                            history_df=history_df if primary_tier == "tier1b" else None,
+                            device=DEVICE,
+                        )
+                        rv_pred_acc = np.clip(
+                            float(acc_w["w_fast"]) * rv_fast
+                            + float(acc_w["w_nn"]) * rv_nn,
+                            0.0,
+                            None,
+                        )
+                        unseen_with_chal = rv_te_fit.with_columns(
+                            pl.Series(
+                                "_challenger_pred",
+                                np.asarray(rv_pred_acc, dtype=np.float64),
+                            )
+                        )
+                        reval_train_cutoff = champ_train_max.isoformat()
+            elif champ_train_max is not None:
+                eval_with_chal = eval_raw_df.with_columns(
+                    pl.Series(
+                        "_challenger_pred",
+                        np.asarray(challenger_pred_acc, dtype=np.float64),
+                    )
                 )
-                base_df = unseen_df.drop(
+                unseen_with_chal = eval_with_chal.filter(
+                    pl.col("date") > champ_train_max
+                )
+                reval_train_cutoff = None
+
+            if len(unseen_with_chal) >= min_unseen_rows:
+                base_df = unseen_with_chal.drop(
                     ["station_target_encoded", *PROFILE_FEATURES], strict=False
                 )
                 champ_eval_df = champ.target_encoder.transform(
@@ -599,7 +727,8 @@ def _evaluate_existing_champion(
                 unseen_max = champ_eval_df["date"].max()
                 logger.info(
                     f"[Champion 동일 미관측 구간 1:1 재평가] version={champ.model_version}, "
-                    f"tier={champ_tier.tier_name}, rows={len(champ_eval_df):,}, "
+                    f"tier={champ_tier.tier_name}, cutoff={reval_train_cutoff or 'custom'}, "
+                    f"rows={len(champ_eval_df):,}, "
                     f"Champion RMSE={champ_diag['metrics']['rmse']:.2f} vs "
                     f"Challenger RMSE={chal_diag['metrics']['rmse']:.2f}"
                 )
@@ -611,6 +740,7 @@ def _evaluate_existing_champion(
                     "comparison_mode": "same_window_reval",
                     "champion_model_version": champ.model_version,
                     "champion_evaluated_tier": champ_tier.tier_name,
+                    "matched_train_cutoff": reval_train_cutoff,
                     "comparison_date_range": {
                         "min_date": unseen_min.isoformat()
                         if isinstance(unseen_min, date)
@@ -622,7 +752,7 @@ def _evaluate_existing_champion(
                     },
                 }
             logger.info(
-                f"Champion 학습 말일({champ_train_max}) 이후 미관측 홀드아웃 행({len(unseen_df)}행)이 "
+                f"Champion 학습 말일({champ_train_max}) 이후 미관측 홀드아웃 행({len(unseen_with_chal)}행)이 "
                 f"최소 요건({min_unseen_rows}행) 미만이라 인샘플 누출 방지를 위해 metrics.json 기준으로 비교합니다."
             )
         except Exception as exc:
@@ -640,6 +770,7 @@ def _evaluate_existing_champion(
             "comparison_mode": "stored_metrics_fallback",
             "champion_model_version": None,
             "champion_evaluated_tier": None,
+            "matched_train_cutoff": None,
             "comparison_date_range": None,
         }
     return {
@@ -650,6 +781,7 @@ def _evaluate_existing_champion(
         "comparison_mode": "initial_model",
         "champion_model_version": None,
         "champion_evaluated_tier": None,
+        "matched_train_cutoff": None,
         "comparison_date_range": None,
     }
 
@@ -1006,6 +1138,9 @@ def run_pipeline(
     assert primary_eval is not None
 
     primary_eval_df = t1_ho_te if primary_tier == "tier1b" else ho_test
+    primary_lgb_cfg = t1_lgb_cfg if primary_tier == "tier1b" else t0_lgb_cfg
+    primary_rf_cfg = t1_rf_cfg if primary_tier == "tier1b" else t0_rf_cfg
+    primary_da_cfg = t1_da_cfg if primary_tier == "tier1b" else t0_da_cfg
     champion_eval = _evaluate_existing_champion(
         ckpt_dir=ckpt_dir,
         metrics_file=metrics_file,
@@ -1013,6 +1148,13 @@ def run_pipeline(
         eval_raw_df=primary_eval_df,
         challenger_pred_acc=primary_eval["ho_pred_acc"],
         history_df=df_enriched,
+        primary_weights=primary_eval["weights"],
+        primary_lgb_cfg=primary_lgb_cfg,
+        primary_rf_cfg=primary_rf_cfg,
+        primary_da_cfg=primary_da_cfg,
+        gap_days=gap_days,
+        seed=seed,
+        custom_range_used=custom_range_used,
     )
     champion_metrics = champion_eval["metrics"]
     challenger_gate_metrics = (
@@ -1027,6 +1169,10 @@ def run_pipeline(
     )
 
     trained_at = datetime.now(timezone.utc).replace(microsecond=0)
+    run_date_kst = trained_at.astimezone(KST).date()
+    train_run_dir, run_date_str, train_run_idx = allocate_run_dir(
+        base_out_dir / "runs", run_date=run_date_kst
+    )
     project_version = str(cfg.get("project", {}).get("version", "0.2.0"))
     model_version = (
         f"{project_version}-gapsafe{gap_days}-{trained_at.strftime('%Y%m%dT%H%M%SZ')}"
@@ -1070,6 +1216,8 @@ def run_pipeline(
         "gap_days": gap_days,
         "primary_tier": primary_tier,
         "trained_at": trained_at.isoformat(),
+        "run_date": run_date_str,
+        "run_index": train_run_idx,
         "train_row_count": int(len(deploy_df)),
         "train_date_range": {
             "min_date": min_d.isoformat()
@@ -1085,11 +1233,15 @@ def run_pipeline(
     eval_comparison_payload: dict[str, Any] = {
         "model_version": model_version,
         "evaluated_at": trained_at.isoformat(),
+        "run_date": run_date_str,
+        "run_index": train_run_idx,
+        "run_dir": str(train_run_dir),
         "primary_tier": primary_tier,
         "gap_days": gap_days,
         "comparison_mode": champion_eval["comparison_mode"],
         "champion_model_version": champion_eval["champion_model_version"],
         "champion_evaluated_tier": champion_eval["champion_evaluated_tier"],
+        "matched_train_cutoff": champion_eval.get("matched_train_cutoff"),
         "eval_date_range": {
             "min_date": eval_min_d.isoformat()
             if isinstance(eval_min_d, date)
@@ -1111,13 +1263,21 @@ def run_pipeline(
             "tier1b": tier1b_eval["diagnostics"] if tier1b_eval is not None else None,
         },
     }
+    atomic_write_json(eval_comparison_payload, train_run_dir / "eval_comparison.json")
     atomic_write_json(eval_comparison_payload, eval_comparison_file)
 
     promoted = (not enforce_promotion_gate) or (
         gate_result["decision"] == "auto_promote"
     )
     saved_ckpt_paths: dict[str, Path] = {}
+    saved_ckpt_dir: Path | None = None
+    active_pointer_path: Path | None = None
     staged = False
+    eff_staging_root = (
+        Path(staging_dir)
+        if staging_dir is not None
+        else (base_out_dir / "checkpoints_staging")
+    )
     eff_staging_dir: Path | None = None
     staging_manifest_path: Path | None = None
 
@@ -1126,6 +1286,9 @@ def run_pipeline(
         "feature_set": OPERATIONAL_FEATURE_SET,
         "gap_days": gap_days,
         "primary_tier": primary_tier,
+        "run_date": run_date_str,
+        "run_index": train_run_idx,
+        "run_dir": str(train_run_dir),
         "promotion_gate": gate_result,
         "tiers": {
             "tier0": tier0_eval["metrics"],
@@ -1133,10 +1296,14 @@ def run_pipeline(
         },
         "models": primary_eval["metrics"],
     }
+    atomic_write_json(all_metrics, train_run_dir / "metrics.json")
 
     if promoted:
+        saved_ckpt_dir, ckpt_date_str, ckpt_run_idx = allocate_run_dir(
+            ckpt_dir, run_date=run_date_kst
+        )
         saved_ckpt_paths = _save_checkpoints_atomic(
-            ckpt_dir=ckpt_dir,
+            ckpt_dir=saved_ckpt_dir,
             target_encoder=deploy_stn_enc,
             profile_encoder=deploy_prof_enc,
             tier0_lgb=deploy_t0_lgb,
@@ -1147,21 +1314,28 @@ def run_pipeline(
             tier1b_rf=deploy_t1_rf if tier1b_available else None,
             tier1b_da=deploy_t1_da if tier1b_available else None,
         )
+        active_pointer_path = write_active_checkpoint_pointer(
+            ckpt_dir,
+            saved_ckpt_dir,
+            model_version=model_version,
+            primary_tier=primary_tier,
+            run_date=ckpt_date_str,
+            run_index=ckpt_run_idx,
+            updated_at=trained_at.isoformat(),
+        )
         atomic_write_json(all_metrics, metrics_file)
+        _clear_staging_pointer(eff_staging_root)
         logger.info(
-            f"체크포인트 원자적 저장 완료: {ckpt_dir} (version={model_version})"
+            f"체크포인트 원자적 저장 완료: {saved_ckpt_dir} (active={active_pointer_path}, version={model_version})"
         )
     elif (
         enforce_promotion_gate
         and gate_result["decision"] == "gray_zone"
         and bool(gate_result.get("hard_guardrail_passed"))
     ):
-        eff_staging_dir = (
-            Path(staging_dir)
-            if staging_dir is not None
-            else (base_out_dir / "checkpoints_staging")
+        eff_staging_dir, stg_date_str, stg_run_idx = allocate_run_dir(
+            eff_staging_root, run_date=run_date_kst
         )
-        eff_staging_dir.mkdir(parents=True, exist_ok=True)
         staged_paths = _save_checkpoints_atomic(
             ckpt_dir=eff_staging_dir,
             target_encoder=deploy_stn_enc,
@@ -1177,6 +1351,8 @@ def run_pipeline(
         staging_manifest_payload: dict[str, Any] = {
             "model_version": model_version,
             "staged_at": trained_at.isoformat(),
+            "run_date": stg_date_str,
+            "run_index": stg_run_idx,
             "primary_tier": primary_tier,
             "gap_days": gap_days,
             "gate_decision": gate_result["decision"],
@@ -1191,14 +1367,53 @@ def run_pipeline(
         staging_manifest_path = atomic_write_json(
             staging_manifest_payload, eff_staging_dir / "staging_manifest.json"
         )
+        stg_rel = (
+            eff_staging_dir.resolve().relative_to(eff_staging_root.resolve()).as_posix()
+        )
+        atomic_write_json(
+            {
+                "active_dir": stg_rel,
+                "model_version": model_version,
+                "run_date": stg_date_str,
+                "run_index": stg_run_idx,
+                "staged_at": trained_at.isoformat(),
+            },
+            eff_staging_root / "latest_staging.json",
+        )
         staged = True
         logger.warning(
             f"승격 게이트 결과(gray_zone): 현행 Champion을 유지하고 Challenger를 스테이징에 보관했습니다: {eff_staging_dir}"
         )
     else:
+        _clear_staging_pointer(eff_staging_root)
         logger.warning(
             f"승격 게이트 결과({gate_result['decision']})에 따라 현행 Champion 체크포인트를 유지합니다."
         )
+
+    atomic_write_json(
+        {
+            "model_version": model_version,
+            "trained_at": trained_at.isoformat(),
+            "run_date": run_date_str,
+            "run_index": train_run_idx,
+            "run_dir": str(train_run_dir),
+            "primary_tier": primary_tier,
+            "promoted": promoted,
+            "staged": staged,
+            "checkpoint_dir": str(saved_ckpt_dir)
+            if saved_ckpt_dir is not None
+            else None,
+            "active_checkpoint_path": (
+                str(active_pointer_path) if active_pointer_path is not None else None
+            ),
+            "staging_dir": str(eff_staging_dir)
+            if eff_staging_dir is not None
+            else None,
+            "comparison_mode": champion_eval["comparison_mode"],
+            "gate_decision": gate_result["decision"],
+        },
+        train_run_dir / "run_summary.json",
+    )
 
     return {
         "model_version": model_version,
@@ -1206,13 +1421,21 @@ def run_pipeline(
         "gap_days": gap_days,
         "primary_tier": primary_tier,
         "tier1b_available": bool(tier1b_available and tier1b_eval is not None),
+        "run_date": run_date_str,
+        "run_index": train_run_idx,
+        "run_dir": str(train_run_dir),
         "promoted": promoted,
         "staged": staged,
+        "checkpoint_dir": str(saved_ckpt_dir) if saved_ckpt_dir is not None else None,
+        "active_checkpoint_path": (
+            str(active_pointer_path) if active_pointer_path is not None else None
+        ),
         "staging_dir": str(eff_staging_dir) if eff_staging_dir is not None else None,
         "staging_manifest_path": (
             str(staging_manifest_path) if staging_manifest_path is not None else None
         ),
         "comparison_mode": champion_eval["comparison_mode"],
+        "matched_train_cutoff": champion_eval.get("matched_train_cutoff"),
         "promotion_gate": gate_result,
         "checkpoint_paths": {k: str(v) for k, v in saved_ckpt_paths.items()},
         "eval_comparison_path": str(eval_comparison_file),

@@ -43,6 +43,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: false
 
       - name: Sync Python environment (uv)
         run: uv sync --locked
@@ -54,6 +56,7 @@ jobs:
           AGENT_BACKEND: ${{ inputs.agent_backend || 'ollama' }}
           OLLAMA_BASE_URL: ${{ vars.OLLAMA_BASE_URL || 'http://127.0.0.1:11434' }}
           OPS_OLLAMA_MODEL: ${{ vars.OPS_OLLAMA_MODEL || 'gemma4:12b' }}
+          OPS_GPU_LOCK_OWNER: gha-run-${{ github.run_id }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           OPS_NOTIFY_WEBHOOK_URL: ${{ secrets.OPS_NOTIFY_WEBHOOK_URL }}
@@ -69,11 +72,11 @@ jobs:
           uv run python scripts/run_ops_pipeline.py $ARGS
 
       - name: Ensure GPU lock cleanup on exit
-        if: always()
+        if: always() && inputs.dry_run != true
         env:
           OLLAMA_BASE_URL: ${{ vars.OLLAMA_BASE_URL || 'http://127.0.0.1:11434' }}
           OPS_OLLAMA_MODEL: ${{ vars.OPS_OLLAMA_MODEL || 'gemma4:12b' }}
-        run: uv run python scripts/run_ops_pipeline.py unlock-gpu --unload-ollama
+        run: uv run python scripts/run_ops_pipeline.py unlock-gpu --expected-owner "gha-run-${{ github.run_id }}" --unload-ollama
 
       - name: Upload ops manifests & reports
         if: always()
