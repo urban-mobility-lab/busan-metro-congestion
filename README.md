@@ -66,18 +66,17 @@ uv run busan-metro train --step preprocess
 uv run busan-metro predict --horizon short
 ```
 
-### 2.4 연구 파이프라인 실행 (Optuna 2-Track Ablation)
-5대 Feature Group(Set 0~4) 대상 Optuna 하이퍼파라미터 튜닝, 2-Track 롤링·홀드아웃 평가 및 논문 표 생성을 수행합니다.
+### 2.4 연구 파이프라인 실행 (모델 구조 개선 비교 평가)
+운영 피처 기준 v1.0-baseline 대비 D-2 과거 실적 Fast-Track 및 168시간→24시간 Seq2Seq LSTM 모델의 홀드아웃 비교 평가와 결과 표 생성을 수행합니다.
 
 ```bash
-# 1. 전체 Optuna 튜닝 및 2-Track 롤링·홀드아웃 평가 실행
+# 1. 전체 홀드아웃 모델 비교 평가 및 결과 리포트(JSON·Markdown) 생성
 uv run python scripts/run_optuna_2track_ablation.py
 
-# 2. 저장된 최적 파라미터로 튜닝 생략 후 평가만 재실행
-uv run python scripts/run_optuna_2track_ablation.py --skip-tuning
+# 2. 피처 파일 경로 지정 실행
+uv run python scripts/run_optuna_2track_ablation.py --feature-path data/features/metro_features_operational.parquet
 
-# 3. 저장된 체크포인트 가중치 기반 추론 평가 / 결과 표 마크다운만 재생성
-uv run python scripts/run_optuna_2track_ablation.py --eval-from-weights
+# 3. 저장된 결과 JSON 기반 Markdown 표만 재생성
 uv run python scripts/run_optuna_2track_ablation.py --tables-only
 ```
 
@@ -92,5 +91,6 @@ docker compose -f docker/docker-compose.yml up --build
 ## 3. 프로젝트 문서 링크
 
 * [DIRECTORY_STRUCTURE.md](./docs/DIRECTORY_STRUCTURE.md): 디렉터리 구조 및 모듈 매핑 명세
+* [API_SPEC.md](./docs/API_SPEC.md): 사전 추론 예측 결과 조회 REST API 명세
 * [CONTRIBUTING.md](./CONTRIBUTING.md): 협업 브랜치 전략, 커밋 컨벤션, PR 규칙
 * [AGENTS.md](./AGENTS.md): AI 에이전트를 위한 개발 가이드라인
