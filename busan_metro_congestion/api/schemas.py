@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class Station(BaseModel):
@@ -50,3 +51,47 @@ class HealthResponse(BaseModel):
 class ErrorResponse(BaseModel):
     code: str = Field(description="오류 코드")
     message: str = Field(description="사용자에게 보여줄 한국어 메시지")
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(
+        min_length=1,
+        max_length=1000,
+        description="사용자 자연어 질문 (예: '내일 서면역 8시 몇 명?')",
+    )
+    session_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="멀티턴 대화를 이어가기 위한 세션 ID. 생략 시 서버가 새로 발급",
+    )
+
+    @field_validator("message")
+    @classmethod
+    def _strip_and_require_non_empty(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("질문 내용은 비어 있을 수 없습니다.")
+        return stripped
+
+
+class ChatToolTrace(BaseModel):
+    tool: str = Field(description="호출된 읽기 전용 도구 이름")
+    arguments: dict[str, Any] = Field(
+        default_factory=dict, description="도구 호출 인자"
+    )
+    status_code: int = Field(description="도구 실행 HTTP 동등 상태 코드")
+
+
+class ChatResponse(BaseModel):
+    session_id: str = Field(description="세션 ID (후속 질문 시 동일 값 전달)")
+    answer: str = Field(description="한국어 자연어 답변")
+    model: str = Field(description="응답 생성에 사용된 로컬 LLM 모델명")
+    elapsed_ms: int = Field(ge=0, description="질의응답 총 소요 시간 (밀리초)")
+    tool_calls: list[ChatToolTrace] = Field(
+        default_factory=list, description="이번 턴에 실행된 읽기 전용 도구 호출 기록"
+    )
+
+
+class SessionClearResponse(BaseModel):
+    session_id: str = Field(description="초기화 대상 세션 ID")
+    cleared: bool = Field(description="기존 세션 존재 및 삭제 여부")
