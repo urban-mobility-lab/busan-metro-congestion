@@ -37,13 +37,17 @@ def error_response(status_code: int, code: str, message: str) -> JSONResponse:
 
 
 def _describe_validation_error(exc: RequestValidationError) -> str:
-    details = []
+    details: list[str] = []
     for err in exc.errors():
-        field = str(err["loc"][-1]) if err.get("loc") else "요청"
+        loc = err.get("loc") or ()
+        str_parts = [part for part in loc if isinstance(part, str)]
+        field = str_parts[-1] if str_parts else "요청"
         if err.get("type") == "missing":
-            details.append(f"{field} 값이 필요합니다")
+            msg = f"{field} 값이 필요합니다"
         else:
-            details.append(f"{field} 값의 형식이 올바르지 않습니다")
+            msg = f"{field} 값의 형식이 올바르지 않습니다"
+        if msg not in details:
+            details.append(msg)
     return "요청 값이 올바르지 않습니다. " + ", ".join(details) + "."
 
 
