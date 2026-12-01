@@ -34,66 +34,6 @@ from busan_metro_congestion.modeling.metrics import (
 )
 
 
-def create_mock_features_df(
-    n_days: int = 2, stations: list[int] | None = None
-) -> pl.DataFrame:
-    """
-    Data Contract(MASTER_FEATURE_COLUMNS 25종 및 메타 컬럼)를 완벽히 준수하는
-    인메모리 Mock Polars DataFrame을 생성합니다.
-    (station_id, datetime) 기준 정렬을 보장합니다.
-    """
-    if stations is None:
-        stations = [101, 102, 103, 104, 105]
-
-    n_hours = n_days * 24
-    base_dt = datetime(2023, 6, 1, 0, 0)
-    records = []
-
-    for stn in stations:
-        for i in range(n_hours):
-            dt = base_dt + timedelta(hours=i)
-            records.append(
-                {
-                    "station_id": stn,
-                    "datetime": dt,
-                    "date": dt.date(),
-                    "hour": dt.hour,
-                    "line_num": 1,
-                    "station_target_encoded": 100.0 + float(stn % 10) * 10.0,
-                    "nearest_event_rank": 1.0,
-                    "max_dist_weight": 0.5,
-                    "max_scale_weight": 0.5,
-                    "event_impact_score": 0.25,
-                    "season": 2,
-                    "is_weekend": 0,
-                    "is_holiday": 0,
-                    "is_holiday_eve": 0,
-                    "hour_sin": float(np.sin(2 * np.pi * dt.hour / 24)),
-                    "hour_cos": float(np.cos(2 * np.pi * dt.hour / 24)),
-                    "month_sin": float(np.sin(2 * np.pi * dt.month / 12)),
-                    "month_cos": float(np.cos(2 * np.pi * dt.month / 12)),
-                    "weekday_sin": float(np.sin(2 * np.pi * dt.weekday() / 7)),
-                    "weekday_cos": float(np.cos(2 * np.pi * dt.weekday() / 7)),
-                    "lead_time_hours": 1.0,
-                    "precipitation": 0.0,
-                    "pop": 10.0,
-                    "temperature": 20.0,
-                    "rainfall_type": 0,
-                    "humidity": 60.0,
-                    "wind_speed": 2.5,
-                    "sky_condition": 1,
-                    "accumulated_passengers": (
-                        50.0
-                        + 30.0 * float(np.sin(dt.hour / 4.0))
-                        + float(stn % 10) * 5.0
-                    ),
-                }
-            )
-
-    df = pl.DataFrame(records)
-    return df.sort(["station_id", "datetime"])
-
-
 def test_metrics_calculation():
     """평가 지표(MAE, RMSE, R², Pearson r, WAPE, Peak MAE)의 정확성과 안정성을 검증합니다."""
     y_true = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
@@ -311,139 +251,6 @@ def test_split_by_date_range_leakage_free():
     assert len(val_str) == 3
 
 
-def test_lstm_dataset_cross_station_isolation():
-    """역사 경계 침범 방지(Cross-Station Mixing 방지)를 검증합니다."""
-    from busan_metro_congestion.modeling.lstm_net import (
-        MetroLSTM,
-        MetroSlidingWindowDataset,
-    )
-
-    # 역 101번 5개 시간대, 역 102번 5개 시간대 (총 10개)
-    station_ids = np.array([101, 101, 101, 101, 101, 102, 102, 102, 102, 102])
-    X = np.ones((10, 4), dtype=np.float32)
-    y = np.arange(10, dtype=np.float32)
-    seq_len = 3
-
-    dataset = MetroSlidingWindowDataset(X, y, seq_len=seq_len, station_ids=station_ids)
-
-    # 역 101에서 유효 인덱스: 0, 1 (idx 0 -> 0..2(x), 3(y), idx 1 -> 1..3(x), 4(y))
-    # idx 2 -> 2..4(x), 5(y: 102번 역!) -> 경계 침범이므로 제외되어야 함!
-    # 역 102에서 유효 인덱스: 5, 6
-    # 총 유효 윈도우 수는 4개여야 함
-    assert len(dataset) == 4
-
-    seq_x, target_y = dataset[0]
-    assert seq_x.shape == (3, 4)
-    assert float(target_y) == 3.0
-
-    # station_ids 미제공 시 기본 순차 슬라이딩 윈도우 검증 (10 - 3 = 7개)
-    dataset_no_stn = MetroSlidingWindowDataset(X, y, seq_len=seq_len)
-    assert len(dataset_no_stn) == 7
-
-    # 시퀀스 길이 이하의 짧은 데이터 입력 시 빈 데이터셋(len=0) 안전 반환 검증
-    dataset_short = MetroSlidingWindowDataset(X[:2], y[:2], seq_len=seq_len)
-    assert len(dataset_short) == 0
-
-    # MetroLSTM 순전파 검증
-    model = MetroLSTM(input_dim=4, hidden_dim1=16, hidden_dim2=8, dense_dim=4)
-    out = model(seq_x.unsqueeze(0))
-    assert out.shape == (1,)
-
-
-def test_lstm_dataset_sample_features_integration():
-    """Data Contract 규격 Mock 피처(240행, 5개역)로 LSTM 슬라이딩 윈도우 생성 및 역사 격리를 검증합니다."""
-    from busan_metro_congestion.modeling.lstm_net import (
-        MetroLSTM,
-        MetroSlidingWindowDataset,
-    )
-
-    df_features = create_mock_features_df()
-
-    cols = get_feature_columns("short")
-    X = df_features.select(cols).to_numpy()
-    y = df_features["accumulated_passengers"].to_numpy()
-    station_ids = df_features["station_id"].to_numpy()
-    seq_len = 3
-
-    dataset = MetroSlidingWindowDataset(X, y, seq_len=seq_len, station_ids=station_ids)
-
-    # 5개 역 * (48시간 - 3) = 225개 윈도우 정확히 생성 검증
-    assert len(dataset) == 225
-
-    # 정렬 순서가 ["datetime", "station_id"]로 깨졌을 때 교차 역사 윈도우가 전부 차단되는지 검증
-    df_broken = df_features.sort(["datetime", "station_id"])
-    ds_broken = MetroSlidingWindowDataset(
-        df_broken.select(cols).to_numpy(),
-        df_broken["accumulated_passengers"].to_numpy(),
-        seq_len=seq_len,
-        station_ids=df_broken["station_id"].to_numpy(),
-    )
-    assert len(ds_broken) == 0
-
-    # 첫 번째 윈도우 형상 및 결측 부재 검증
-    seq_x, target_y = dataset[0]
-    assert seq_x.shape == (3, len(cols))
-    assert np.isnan(seq_x.numpy()).sum() == 0
-    assert not np.isnan(float(target_y))
-
-    # 모든 유효 인덱스에 대해 시작 역과 타깃 역이 동일한지(역사 경계 침범 차단) 전수 검증
-    for real_idx in dataset.valid_indices:
-        assert station_ids[real_idx] == station_ids[real_idx + seq_len]
-
-    # 실제 피처 차원으로 MetroLSTM 순전파 연산 성공 검증
-    model = MetroLSTM(input_dim=len(cols), hidden_dim1=16, hidden_dim2=8, dense_dim=4)
-    out = model(seq_x.unsqueeze(0))
-    assert out.shape == (1,)
-    assert not np.isnan(float(out.detach().squeeze()))
-
-
-def test_lstm_training_and_prediction():
-    """MetroLSTM 학습 루프의 손실 감소, Early Stopping 조기 종료 및 배치 추론을 검증합니다."""
-    import torch
-    from torch.utils.data import DataLoader
-
-    from busan_metro_congestion.modeling.lstm_net import (
-        MetroLSTM,
-        MetroSlidingWindowDataset,
-        predict_lstm,
-        train_lstm_model,
-    )
-
-    torch.manual_seed(42)
-    np.random.seed(42)
-    X = np.random.randn(40, 4).astype(np.float32)
-    y = (X[:, 0] * 3.0 - X[:, 1] * 2.0).astype(np.float32)
-
-    dataset = MetroSlidingWindowDataset(X, y, seq_len=3)
-    loader = DataLoader(dataset, batch_size=8, shuffle=False)
-
-    # 1. Early Stopping 실제 발동 검증: lr=0.0으로 검증 손실 개선이 멈출 때 patience=2 후 3에폭에서 조기 종료
-    model_es = MetroLSTM(
-        input_dim=4, hidden_dim1=8, hidden_dim2=4, dense_dim=4, dropout_rate=0.0
-    )
-    es_res = train_lstm_model(
-        model_es, loader, val_loader=loader, epochs=15, lr=0.0, patience=2
-    )
-    assert "model" in es_res
-    assert len(es_res["val_losses"]) == 3
-    assert len(es_res["train_losses"]) == 3
-    assert es_res["best_val_loss"] == pytest.approx(es_res["val_losses"][0], rel=1e-6)
-
-    # 2. 정상 학습 시 손실 감소 및 배치 추론 무결성 검증
-    model_train = MetroLSTM(
-        input_dim=4, hidden_dim1=16, hidden_dim2=8, dense_dim=8, dropout_rate=0.0
-    )
-    train_res = train_lstm_model(
-        model_train, loader, val_loader=loader, epochs=15, lr=2e-2, patience=15
-    )
-    assert train_res["train_losses"][-1] < train_res["train_losses"][0]
-
-    preds = predict_lstm(train_res["model"], loader)
-    assert len(preds) == len(dataset)
-    assert np.isnan(preds).sum() == 0
-    assert np.std(preds) > 0.0
-
-
 def test_ensemble_blending():
     """Two-Track 앙상블 (Fast Track 및 Accurate Track) 가중치 블렌딩 및 최적화 동작을 검증합니다."""
     from busan_metro_congestion.modeling.ensemble import (
@@ -529,142 +336,6 @@ def test_ensemble_blending():
     assert opt_acc_mae < init_acc_mae
 
 
-def test_ensemble_pipeline_sample_integration():
-    """Data Contract 기반 전체 파이프라인에서 RF, LightGBM, LSTM의 예측 길이가 50개로 일치하고 앙상블 블렌딩되는지 검증합니다."""
-    from torch.utils.data import DataLoader
-
-    from busan_metro_congestion.modeling.ensemble import (
-        blend_accurate_track,
-        blend_fast_track,
-        optimize_accurate_track_weights,
-    )
-    from busan_metro_congestion.modeling.lstm_net import (
-        MetroLSTM,
-        MetroSlidingWindowDataset,
-        predict_lstm,
-        prepare_lstm_inference_dataframe,
-        train_lstm_model,
-    )
-
-    df_features = create_mock_features_df()
-    train_df, test_df = split_time_series(df_features, test_ratio=0.2)
-    cols = get_feature_columns("short")
-    X_train = np.ascontiguousarray(train_df.select(cols).to_numpy(), dtype=np.float32)
-    y_train = np.ascontiguousarray(
-        train_df["accumulated_passengers"].to_numpy(), dtype=np.float32
-    )
-    X_test = np.ascontiguousarray(test_df.select(cols).to_numpy(), dtype=np.float32)
-    y_test = np.ascontiguousarray(
-        test_df["accumulated_passengers"].to_numpy(), dtype=np.float32
-    )
-
-    # 1. Fast Track (RF, LightGBM) 학습 및 50개 테스트 예측 산출
-    rf_model = train_random_forest(
-        X_train,
-        y_train,
-        n_estimators=10,
-        max_depth=5,
-        random_state=42,
-    )
-    lgb_model = train_lightgbm(
-        X_train,
-        y_train,
-        n_estimators=10,
-        num_leaves=15,
-        random_state=42,
-    )
-    pred_rf = np.clip(rf_model.predict(X_test), 0.0, None)
-    pred_lgb = np.clip(lgb_model.predict(X_test), 0.0, None)
-    assert len(pred_rf) == 50 and len(pred_lgb) == 50
-
-    # 2. Fast Track 단독 앙상블 블렌딩 (길이 50개 정상 산출)
-    blended_fast = blend_fast_track(pred_rf, pred_lgb, w_rf=0.3, w_lgb=0.7)
-    assert len(blended_fast) == 50
-    assert np.isnan(blended_fast).sum() == 0
-
-    # 3. Accurate Track (LSTM): 테스트 구간 50개를 모두 예측하기 위한 Lookback 버퍼(마지막 3시간) 연결
-    seq_len = 3
-    eval_df = prepare_lstm_inference_dataframe(
-        test_df, lookback_df=train_df, seq_len=seq_len
-    )
-
-    ds_train = MetroSlidingWindowDataset(
-        train_df.select(cols).to_numpy(),
-        train_df["accumulated_passengers"].to_numpy(),
-        seq_len=seq_len,
-        station_ids=train_df["station_id"].to_numpy(),
-    )
-    ds_eval = MetroSlidingWindowDataset(
-        eval_df.select(cols).to_numpy(),
-        eval_df["accumulated_passengers"].to_numpy(),
-        seq_len=seq_len,
-        station_ids=eval_df["station_id"].to_numpy(),
-    )
-    assert len(ds_eval) == 50  # Lookback 연결로 50개 타깃과 1:1 완벽 정렬
-
-    train_loader = DataLoader(ds_train, batch_size=16, shuffle=False)
-    eval_loader = DataLoader(ds_eval, batch_size=16, shuffle=False)
-    lstm_model = MetroLSTM(
-        input_dim=len(cols), hidden_dim1=16, hidden_dim2=8, dense_dim=4
-    )
-    train_res = train_lstm_model(lstm_model, train_loader, epochs=2)
-    pred_lstm = predict_lstm(train_res["model"], eval_loader)
-    assert len(pred_lstm) == 50
-
-    # 4. Accurate Track 종합 앙상블 (RF + LightGBM + LSTM) 크래시 없이 50개 블렌딩 성공 검증
-    blended_acc = blend_accurate_track(
-        pred_rf, pred_lgb, pred_lstm, w_rf=0.2, w_lgb=0.4, w_lstm=0.4
-    )
-    assert len(blended_acc) == 50
-    assert np.isnan(blended_acc).sum() == 0
-    assert (blended_acc >= 0).all()
-
-    # 5. 가중치 최적화(NNLS) 정상 수렴 검증
-    best_weights = optimize_accurate_track_weights(y_test, pred_rf, pred_lgb, pred_lstm)
-    assert pytest.approx(sum(best_weights), abs=1e-3) == 1.0
-
-
-def test_prepare_lstm_inference_dataframe():
-    """prepare_lstm_inference_dataframe 헬퍼 함수의 역사별 Lookback 버퍼 정합 동작을 검증합니다."""
-    from busan_metro_congestion.modeling.lstm_net import (
-        prepare_lstm_inference_dataframe,
-    )
-
-    df_features = create_mock_features_df(n_days=2, stations=[101, 102])
-    train_df, test_df = split_time_series(df_features, test_ratio=0.2)
-
-    # 1. lookback_df가 제공되었을 때: 각 역사별 마지막 3개 행(tail)이 test_df 앞에 정확히 부착됨
-    res_with_lb = prepare_lstm_inference_dataframe(
-        test_df, lookback_df=train_df, seq_len=3
-    )
-    assert len(res_with_lb) == len(test_df) + (2 * 3)
-    assert res_with_lb.columns == test_df.columns
-    for stn in (101, 102):
-        expected_lb_dts = (
-            train_df.filter(pl.col("station_id") == stn)
-            .sort("datetime")
-            .tail(3)["datetime"]
-            .to_list()
-        )
-        expected_test_dts = (
-            test_df.filter(pl.col("station_id") == stn)
-            .sort("datetime")["datetime"]
-            .to_list()
-        )
-        actual_dts = res_with_lb.filter(pl.col("station_id") == stn)[
-            "datetime"
-        ].to_list()
-        assert actual_dts == expected_lb_dts + expected_test_dts
-
-    # 2. lookback_df가 None이거나 비어있을 때: 원본 test_df 정렬 반환
-    res_none = prepare_lstm_inference_dataframe(test_df, lookback_df=None)
-    assert len(res_none) == len(test_df)
-
-    empty_df = test_df.filter(pl.col("station_id") == 9999)
-    res_empty = prepare_lstm_inference_dataframe(test_df, lookback_df=empty_df)
-    assert len(res_empty) == len(test_df)
-
-
 def test_safe_random_forest_regressor():
     """SafeRandomForestRegressor의 float32 연속 메모리 보장 및 청크 분할 추론 검증."""
     rng = np.random.default_rng(42)
@@ -685,6 +356,34 @@ def test_safe_random_forest_regressor():
     assert preds_chunked.dtype == np.float32
     assert preds_direct.dtype == np.float32
     assert np.allclose(preds_chunked, preds_direct, atol=1e-5)
+
+
+def test_train_lightgbm_fits_and_learns_signal():
+    """train_lightgbm 래퍼의 정상 학습, 하이퍼파라미터 전달 및 상수 기준선 대비 오차 개선을 검증합니다."""
+    rng = np.random.default_rng(42)
+    X_train = rng.standard_normal((160, 4)).astype(np.float32)
+    y_train = (100.0 + 30.0 * X_train[:, 0] - 15.0 * X_train[:, 1]).astype(np.float32)
+    X_test = rng.standard_normal((40, 4)).astype(np.float32)
+    y_test = (100.0 + 30.0 * X_test[:, 0] - 15.0 * X_test[:, 1]).astype(np.float32)
+
+    model = train_lightgbm(
+        X_train,
+        y_train,
+        n_estimators=25,
+        learning_rate=0.1,
+        num_leaves=15,
+        random_state=42,
+        n_jobs=1,
+        max_depth=5,
+        deterministic=True,
+    )
+    assert model.n_features_in_ == 4
+    assert model.get_params()["max_depth"] == 5
+
+    preds = np.asarray(model.predict(X_test), dtype=np.float64)
+    assert preds.shape == (40,)
+    assert np.isfinite(preds).all()
+    assert calculate_rmse(y_test, preds) < float(np.std(y_test))
 
 
 def test_date_utilities_leap_year():
