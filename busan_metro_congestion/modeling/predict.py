@@ -654,6 +654,8 @@ def _predict_with_tier(
     df: pl.DataFrame,
     track: str,
     history_df: pl.DataFrame | None = None,
+    date_col: str = "target_date",
+    hour_col: str = "target_hour",
 ) -> np.ndarray:
     """단일 티어 모델(Fast-Track 또는 Accurate-Track)로 비음수 예측 배열을 산출합니다."""
     if len(df) == 0:
@@ -686,8 +688,8 @@ def _predict_with_tier(
         tier_models.day_ahead_bundle,
         df,
         history_df=history_df,
-        date_col="target_date",
-        hour_col="target_hour",
+        date_col=date_col,
+        hour_col=hour_col,
         device=DEVICE,
     )
     pred_acc = (
@@ -706,6 +708,7 @@ def run_batch_inference(
     checkpoint_dir: Path | str | None = None,
     output_path: Path | str | None = None,
     manifest_out: Path | str | None = None,
+    archive_dir: Path | str | None = None,
     history_path: Path | str | None = None,
     station_master_path: Path | str | None = None,
     calendar_master_path: Path | str | None = None,
@@ -890,6 +893,13 @@ def run_batch_inference(
     )
 
     saved_path = save_predictions_atomic(df_predictions, eff_output_path)
+    archived_path: Path | None = None
+    if archive_dir is not None:
+        snapshot_target = (
+            Path(archive_dir) / f"predictions_{eff_start.isoformat()}.parquet"
+        )
+        archived_path = atomic_write_parquet(df_predictions, snapshot_target)
+        logger.info(f"예측 스냅샷 아카이브 저장 완료: {archived_path}")
 
     run_summary: dict[str, Any] = {
         "mode": "predict",
@@ -909,6 +919,7 @@ def run_batch_inference(
         "max_actual_date": max_actual_date.isoformat() if max_actual_date else None,
         "max_gap_days": max_gap_days,
         "output_path": str(saved_path),
+        "archive_path": str(archived_path) if archived_path is not None else None,
         "checkpoint_dir": str(eff_ckpt_dir),
         "generated_at": generated_at_utc.isoformat(),
     }

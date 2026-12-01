@@ -64,6 +64,10 @@ data/processed/**
 
 # Model Weights & Artifacts (학습 가중치 및 체크포인트)
 artifacts/**/checkpoints/**
+artifacts/**/checkpoints_staging/**
+artifacts/ops/**
+artifacts/predictions/history/**
+artifacts/.gpu.lock
 artifacts/**/*.pt
 artifacts/**/*.pth
 artifacts/**/*.bin
