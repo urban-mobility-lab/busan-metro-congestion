@@ -231,7 +231,9 @@ def test_gpu_lock_ownership_non_fatal_unload_and_stale_boundaries(
     assert read_gpu_lock_metadata(lock_path)["run_id"] == "other-process-run-id"
 
 
-def test_ops_reporter_local_and_github_publish_modes(tmp_path: Path) -> None:
+def test_ops_reporter_local_and_github_publish_modes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     posted: list[dict[str, Any]] = []
 
     def ok_post(
@@ -327,6 +329,28 @@ def test_ops_reporter_local_and_github_publish_modes(tmp_path: Path) -> None:
     assert res_err["github_published"] is False
     assert "github unreachable" in str(res_err["github_error"])
     assert "ghp_live_secret_token_99" not in str(res_err["github_error"])
+
+    # 접두사 패턴(ghp_ 등)에 걸리지 않는 토큰도 생성자 주입값 기준으로 에러·로그에서 마스킹
+    opaque_token = "opaque0token0value0xyz"
+
+    def fail_post_opaque(*args: Any, **kwargs: Any) -> MagicMock:
+        raise requests.HTTPError(f"401 Client Error: bad credentials {opaque_token}")
+
+    opaque_reporter = OpsReporter(
+        reports_dir=tmp_path / "reports",
+        github_token=opaque_token,
+        github_repository="owner/repo",
+        publish_to_github=True,
+        http_post=fail_post_opaque,
+    )
+    with caplog.at_level("WARNING", logger="ops_reporter"):
+        res_opaque = opaque_reporter.publish_report(
+            title="불투명 토큰 오류", markdown_body="내용"
+        )
+    assert res_opaque["github_published"] is False
+    assert res_opaque["github_error"] == "401 Client Error: bad credentials [REDACTED]"
+    assert "bad credentials [REDACTED]" in caplog.text
+    assert opaque_token not in caplog.text
 
 
 def test_agent_hard_guardrail_blocks_promote_and_unknown_tools(tmp_path: Path) -> None:
@@ -842,3 +866,30 @@ def test_webhook_notification_channel_dispatch_cooldown_and_isolation(
     assert Path(dry_logged["incident_jsonl_path"]).exists()
     assert dry_logged["notifications"] == []
     assert dry_sent == []
+
+    # 6) 환경변수에 없는 생성자 주입 토큰이 정상 전송 payload의 모든 서술 필드에서 마스킹됨
+    #    (Authorization 헤더에는 원문 토큰이 유지되어야 인증이 성립)
+    sent_requests.clear()
+    direct_token = "DIRECT_PAYLOAD_TOKEN_88"
+    direct_wh = WebhookNotificationChannel(
+        webhook_url="https://notify.internal.example/hook",
+        bearer_token=direct_token,
+        http_post=ok_post,
+    )
+    direct_res = direct_wh.notify(
+        {
+            "event_type": "unexpected_error",
+            "severity": "critical",
+            "narrative": f"인증 실패: token {direct_token} 거부",
+            "error_summary": f"401 for {direct_token}",
+            "suggested_actions": [f"{direct_token} 재발급", "설정 점검"],
+        }
+    )
+    assert direct_res["sent"] is True
+    assert len(sent_requests) == 1
+    sent_payload = sent_requests[0]["json"]
+    assert sent_requests[0]["headers"]["Authorization"] == f"Bearer {direct_token}"
+    assert direct_token not in json.dumps(sent_payload, ensure_ascii=False)
+    assert sent_payload["narrative"] == "인증 실패: token [REDACTED] 거부"
+    assert sent_payload["error_summary"] == "401 for [REDACTED]"
+    assert sent_payload["suggested_actions"] == ["[REDACTED] 재발급", "설정 점검"]

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 from datetime import date, datetime, timedelta, timezone
@@ -1304,24 +1305,51 @@ def test_ops_cli_contracts_fail_on_blocked_and_workflow_parser_compatibility(
         )
     )
     parser = ops_cli.build_parser()
-    # 워크플로우 커맨드 템플릿의 실제 인자 조합을 파싱해 플래그 불일치를 조기 탐지
-    parsed_sync = parser.parse_args(
-        shlex.split(
-            "--publish-github --json-summary sync-and-train --fail-on-blocked --force-train --dry-run"
-        )
-    )
-    assert parsed_sync.command == "sync-and-train"
-    assert parsed_sync.fail_on_blocked is True
-    parsed_pred = parser.parse_args(
-        shlex.split(
-            "--publish-github --json-summary batch-predict --days 14 --track accurate --tier auto --fail-on-blocked --dry-run"
-        )
-    )
-    assert parsed_pred.command == "batch-predict"
-    assert parsed_pred.days == 14
-    parsed_unlock = parser.parse_args(shlex.split("unlock-gpu --unload-ollama"))
-    assert parsed_unlock.command == "unlock-gpu"
-    assert parsed_unlock.unload_ollama is True
+
+    def _workflow_cli_invocations(wf: dict[str, Any]) -> list[list[str]]:
+        """워크플로우 run 스크립트에서 run_ops_pipeline.py 실제 인자 조합을 추출한다.
+
+        ARGS 변수는 기본값에 모든 조건부(`ARGS="$ARGS ..."`) 플래그를 누적한 최대 조합으로,
+        `${{ a || b }}` 표현식은 기본값 b로 치환한다.
+        """
+        invocations: list[list[str]] = []
+        for job in wf["jobs"].values():
+            for step in job.get("steps", []):
+                script = step.get("run") or ""
+                if "run_ops_pipeline.py" not in script:
+                    continue
+                script = re.sub(r"\$\{\{[^}]*\|\|\s*([^\s}]+)\s*\}\}", r"\1", script)
+                args_tokens: list[str] = []
+                for line in script.splitlines():
+                    line = line.strip()
+                    m_base = re.fullmatch(r'ARGS="([^"$]*)"', line)
+                    m_add = re.fullmatch(r'ARGS="\$ARGS ([^"]*)"', line)
+                    if m_base:
+                        args_tokens = shlex.split(m_base.group(1))
+                    elif m_add:
+                        args_tokens += shlex.split(m_add.group(1))
+                    elif "run_ops_pipeline.py" in line:
+                        tail = line.split("run_ops_pipeline.py", 1)[1].strip()
+                        argv = args_tokens if tail == "$ARGS" else shlex.split(tail)
+                        assert not any("${{" in tok for tok in argv), argv
+                        invocations.append(argv)
+        return invocations
+
+    sync_invocations = _workflow_cli_invocations(sync_wf)
+    pred_invocations = _workflow_cli_invocations(pred_wf)
+    # 추출 누락으로 검증이 공회전하지 않도록 기대 호출 수를 고정
+    assert len(sync_invocations) == 2
+    assert len(pred_invocations) == 1
+    parsed_by_command: dict[str, Any] = {}
+    for argv in sync_invocations + pred_invocations:
+        # 미지원 플래그가 있으면 argparse가 SystemExit(2)를 발생시킴
+        parsed = parser.parse_args(argv)
+        parsed_by_command[parsed.command] = parsed
+    assert set(parsed_by_command) == {"sync-and-train", "batch-predict", "unlock-gpu"}
+    assert parsed_by_command["sync-and-train"].fail_on_blocked is True
+    assert parsed_by_command["batch-predict"].fail_on_blocked is True
+    assert parsed_by_command["batch-predict"].days == 14
+    assert parsed_by_command["unlock-gpu"].unload_ollama is True
 
     # refresh-predictions(workflow_call) 재귀 데드락 방지: batch-predict는 workflow_call 트리거와 분기된 concurrency를 가져야 함
     pred_on = pred_wf.get("on", pred_wf.get(True))
