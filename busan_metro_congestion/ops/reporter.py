@@ -109,6 +109,12 @@ class WebhookNotificationChannel:
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
 
+        def _scrub(val: str) -> str:
+            out = redact_secrets(val)
+            if self._bearer_token and len(self._bearer_token) >= 6:
+                out = out.replace(self._bearer_token, "[REDACTED]")
+            return out
+
         payload: dict[str, Any] = {
             "service": "busan-metro-congestion",
             "timestamp": event.get("timestamp"),
@@ -116,11 +122,10 @@ class WebhookNotificationChannel:
             "severity": event.get("severity"),
             "stage": event.get("stage"),
             "error_type": event.get("error_type"),
-            "narrative": redact_secrets(str(event.get("narrative") or "")),
-            "error_summary": redact_secrets(str(event.get("error_summary") or ""))
-            or None,
+            "narrative": _scrub(str(event.get("narrative") or "")),
+            "error_summary": _scrub(str(event.get("error_summary") or "")) or None,
             "suggested_actions": [
-                redact_secrets(str(a)) for a in (event.get("suggested_actions") or [])
+                _scrub(str(a)) for a in (event.get("suggested_actions") or [])
             ],
             "report_path": event.get("report_path"),
             "incident_log_path": event.get("incident_log_path"),
@@ -147,6 +152,8 @@ class WebhookNotificationChannel:
             }
         except Exception as exc:
             err_msg = redact_secrets(str(exc))
+            if self._bearer_token and len(self._bearer_token) >= 6:
+                err_msg = err_msg.replace(self._bearer_token, "[REDACTED]")
             logger.warning("Webhook 알림 전송 실패(비치명적): %s", err_msg)
             return {
                 "channel": self.channel_name,
@@ -317,8 +324,11 @@ class OpsReporter:
                 result["title"],
             )
         except Exception as exc:
-            logger.warning("GitHub 이슈 발행 실패(로컬 리포트는 보존됨): %s", exc)
-            result["github_error"] = str(exc)
+            safe_err = redact_secrets(str(exc))
+            if self._github_token and len(self._github_token) >= 6:
+                safe_err = safe_err.replace(self._github_token, "[REDACTED]")
+            logger.warning("GitHub 이슈 발행 실패(로컬 리포트는 보존됨): %s", safe_err)
+            result["github_error"] = safe_err
 
         return result
 

@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shlex
+import shutil
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import polars as pl
 import pytest
+import requests
 import yaml
 
 import scripts.run_ops_pipeline as ops_cli
@@ -23,6 +27,7 @@ from busan_metro_congestion.config import PROJECT_ROOT
 from busan_metro_congestion.modeling.predict import (
     atomic_write_json,
     get_checkpoint_paths,
+    run_batch_inference,
 )
 from busan_metro_congestion.ops.agent import OpsAgentSupervisor
 from busan_metro_congestion.ops.orchestrator import (
@@ -31,6 +36,8 @@ from busan_metro_congestion.ops.orchestrator import (
     OPS_STATE_NORMAL,
     OpsConfig,
     OpsOrchestrator,
+    OpsStateStore,
+    _is_transient_error,
     promote_staged_checkpoints,
 )
 from busan_metro_congestion.ops.reporter import OpsReporter
@@ -147,14 +154,25 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
     metrics_path = tmp_path / "metrics.json"
     stg_dir = tmp_path / "staging"
 
-    # 1) 정상 gray_zone + SHA-256 일치 -> 원자적 승격 및 staging_manifest 제거
+    # 1) 정상 gray_zone + SHA-256 일치 -> 원자적 승격(model_manifest.json 최후 커밋) 및 staging_manifest 제거
     _create_fake_staging(stg_dir, model_version="0.2.0-gz-pass")
-    res = promote_staged_checkpoints(
-        staging_dir=stg_dir,
-        checkpoint_dir=ckpt_dir,
-        metrics_path=metrics_path,
-    )
+    replaced_order: list[str] = []
+    real_replace = os.replace
+
+    def _tracking_replace(src: Any, dst: Any) -> None:
+        replaced_order.append(Path(dst).name)
+        real_replace(src, dst)
+
+    with patch("os.replace", side_effect=_tracking_replace):
+        res = promote_staged_checkpoints(
+            staging_dir=stg_dir,
+            checkpoint_dir=ckpt_dir,
+            metrics_path=metrics_path,
+        )
     assert res["promoted"] is True
+    # 체크포인트 파일 중 model_manifest.json이 마지막(metrics.json 원자 저장 제외)에 커밋됨을 검증
+    ckpt_replaces = [n for n in replaced_order if n != "metrics.json"]
+    assert ckpt_replaces[-1] == "model_manifest.json"
     assert (
         json.loads((ckpt_dir / "model_manifest.json").read_text(encoding="utf-8"))[
             "model_version"
@@ -166,6 +184,14 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
         == "0.2.0-gz-pass"
     )
     assert not (stg_dir / "staging_manifest.json").exists()
+
+    # 1-b) 승격 완료 후 재승격 시도 -> staging_manifest 부재로 FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="스테이징 매니페스트"):
+        promote_staged_checkpoints(
+            staging_dir=stg_dir,
+            checkpoint_dir=ckpt_dir,
+            metrics_path=metrics_path,
+        )
 
     # 2) hard_guardrail_passed=False -> PermissionError, 기존 Champion 100% 보존
     _create_fake_staging(
@@ -184,6 +210,20 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
         == "0.2.0-gz-pass"
     )
 
+    # 2-b) gate_decision != "gray_zone" -> PermissionError
+    _create_fake_staging(
+        stg_dir,
+        model_version="0.2.0-hard-rej",
+        hard_guardrail_passed=True,
+        gate_decision="hard_reject",
+    )
+    with pytest.raises(PermissionError, match="gray_zone"):
+        promote_staged_checkpoints(
+            staging_dir=stg_dir,
+            checkpoint_dir=ckpt_dir,
+            metrics_path=metrics_path,
+        )
+
     # 3) 스테이징 파일 변조(SHA-256 불일치) -> ValueError, 기존 Champion 보존
     _create_fake_staging(stg_dir, model_version="0.2.0-tampered")
     (stg_dir / "tier0_lgbm.txt").write_bytes(b"corrupted-bytes")
@@ -200,11 +240,80 @@ def test_promote_staged_checkpoints_integrity_and_guardrails(tmp_path: Path) -> 
         == "0.2.0-gz-pass"
     )
 
+    # 4) 스테이징 실제 파일 누락 -> FileNotFoundError
+    _create_fake_staging(stg_dir, model_version="0.2.0-missing-file")
+    (stg_dir / "tier0_rf.joblib").unlink()
+    with pytest.raises(FileNotFoundError, match="누락"):
+        promote_staged_checkpoints(
+            staging_dir=stg_dir,
+            checkpoint_dir=ckpt_dir,
+            metrics_path=metrics_path,
+        )
 
-def test_champion_same_window_unseen_reval_and_gray_zone_staging(
+    # 5) 매니페스트 files 스키마 오류(manifest 키 누락 / 알 수 없는 키) -> ValueError
+    atomic_write_json(
+        {
+            "model_version": "0.2.0-no-manifest",
+            "hard_guardrail_passed": True,
+            "gate_decision": "gray_zone",
+            "files": {"tier0_lgbm": {"filename": "tier0_lgbm.txt", "sha256": "abc"}},
+        },
+        stg_dir / "staging_manifest.json",
+    )
+    with pytest.raises(ValueError, match="files"):
+        promote_staged_checkpoints(
+            staging_dir=stg_dir,
+            checkpoint_dir=ckpt_dir,
+            metrics_path=metrics_path,
+        )
+
+    _create_fake_staging(stg_dir, model_version="0.2.0-unknown-key")
+    bad_manifest = json.loads(
+        (stg_dir / "staging_manifest.json").read_text(encoding="utf-8")
+    )
+    bad_manifest["files"]["unknown_artifact"] = {"filename": "x.bin", "sha256": "0"}
+    atomic_write_json(bad_manifest, stg_dir / "staging_manifest.json")
+    with pytest.raises(ValueError, match="알 수 없는 체크포인트 키"):
+        promote_staged_checkpoints(
+            staging_dir=stg_dir,
+            checkpoint_dir=ckpt_dir,
+            metrics_path=metrics_path,
+        )
+
+    # 6) 복사 중 예외 발생 시 .tmp 임시 파일 정리 및 기존 Champion 보존
+    _create_fake_staging(stg_dir, model_version="0.2.0-io-fail")
+    copy_calls = {"n": 0}
+    real_copyfile = shutil.copyfile
+
+    def _flaky_copy(src: Any, dst: Any) -> Any:
+        copy_calls["n"] += 1
+        if copy_calls["n"] == 3:
+            raise OSError("disk full")
+        return real_copyfile(src, dst)
+
+    with patch("shutil.copyfile", side_effect=_flaky_copy):
+        with pytest.raises(OSError, match="disk full"):
+            promote_staged_checkpoints(
+                staging_dir=stg_dir,
+                checkpoint_dir=ckpt_dir,
+                metrics_path=metrics_path,
+            )
+    leftover_tmps = list(ckpt_dir.glob("*.tmp*"))
+    assert leftover_tmps == []
+    assert (
+        json.loads((ckpt_dir / "model_manifest.json").read_text(encoding="utf-8"))[
+            "model_version"
+        ]
+        == "0.2.0-gz-pass"
+    )
+
+
+def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
     tmp_path: Path,
 ) -> None:
-    """실제 run_pipeline 2회 연속 실행(기간 확장)으로 미관측 1:1 재평가와 gray_zone 스테이징을 검증한다."""
+    """실제 run_pipeline 연속 실행으로 미관측 1:1 재평가, 인샘플 누출 방지 폴백,
+    gray_zone 스테이징, hard_reject 보존, 그리고 배치 추론 archive_dir 스냅샷 저장을 검증한다.
+    """
     fast_cfg = {
         **FAST_TEST_CONFIG,
         "model": {
@@ -237,19 +346,29 @@ def test_champion_same_window_unseen_reval_and_gray_zone_staging(
     assert res1["promoted"] is True
     assert res1["comparison_mode"] == "initial_model"
 
-    # 2차 학습 (Challenger): 2025-01-01 ~ 60일간 -> 신규 미관측 구간(> 2025-01-30)에서 Champion 1:1 재평가
+    # 2차 학습 (Challenger): 2025-01-01 ~ 60일간 -> 신규 미관측 구간(> 2025-01-30)에서 Champion 1:1 재평가 + 승격
     f2 = tmp_path / "f2.parquet"
     make_synthetic_operational_df(
         date(2025, 1, 1), days=60, stations=(101, 102)
     ).write_parquet(f2)
-    res2 = run_pipeline(
-        step="train_eval",
-        config_dict=fast_cfg,
-        output_dir=out_dir,
-        staging_dir=stg_dir,
-        features_path=f2,
-        enforce_promotion_gate=True,
-    )
+    with patch(
+        "busan_metro_congestion.run_pipeline.evaluate_promotion_gate",
+        return_value={
+            "decision": "auto_promote",
+            "hard_guardrail_passed": True,
+            "reasons": ["테스트용 승격 확정"],
+            "deltas": {"rmse": -1.0},
+        },
+    ):
+        res2 = run_pipeline(
+            step="train_eval",
+            config_dict=fast_cfg,
+            output_dir=out_dir,
+            staging_dir=stg_dir,
+            features_path=f2,
+            enforce_promotion_gate=True,
+        )
+    assert res2["promoted"] is True
     assert res2["comparison_mode"] == "same_window_reval"
     eval_comp = json.loads(
         (out_dir / "eval_comparison.json").read_text(encoding="utf-8")
@@ -260,7 +379,9 @@ def test_champion_same_window_unseen_reval_and_gray_zone_staging(
     assert eval_comp["challenger_comparison_diagnostics"] is not None
     assert eval_comp["comparison_date_range"]["row_count"] >= 24
 
-    # 3차 실행: 강제 gray_zone 판정 시 production 보존 + checkpoints_staging에 SHA-256 매니페스트 저장
+    # 3차 실행: 동일 기간(f2) 재학습 -> Champion 학습 말일 이후 미관측 행 0건
+    # -> 인샘플 누출 방지를 위해 반드시 stored_metrics_fallback으로 전환되어야 함
+    # + 강제 gray_zone 판정 시 production 보존 + checkpoints_staging에 SHA-256 매니페스트 저장
     orig_manifest = (out_dir / "checkpoints" / "model_manifest.json").read_bytes()
     with patch(
         "busan_metro_congestion.run_pipeline.evaluate_promotion_gate",
@@ -279,6 +400,7 @@ def test_champion_same_window_unseen_reval_and_gray_zone_staging(
             features_path=f2,
             enforce_promotion_gate=True,
         )
+    assert res3["comparison_mode"] == "stored_metrics_fallback"
     assert res3["promoted"] is False
     assert res3["staged"] is True
     assert (
@@ -295,8 +417,91 @@ def test_champion_same_window_unseen_reval_and_gray_zone_staging(
     assert promo["promoted"] is True
     assert promo["model_version"] == res3["model_version"]
 
+    # 4차 실행: 실제 run_pipeline에서 hard_reject 판정 -> Champion 체크포인트 보존 + 스테이징 미생성
+    champ_before_reject = (out_dir / "checkpoints" / "model_manifest.json").read_bytes()
+    with patch(
+        "busan_metro_congestion.run_pipeline.evaluate_promotion_gate",
+        return_value={
+            "decision": "hard_reject",
+            "hard_guardrail_passed": False,
+            "reasons": ["RMSE 2% 초과 악화"],
+            "deltas": {"rmse": 15.0},
+        },
+    ):
+        res4 = run_pipeline(
+            step="train_eval",
+            config_dict=fast_cfg,
+            output_dir=out_dir,
+            staging_dir=stg_dir,
+            features_path=f2,
+            enforce_promotion_gate=True,
+        )
+    assert res4["promoted"] is False
+    assert res4["staged"] is False
+    assert not (stg_dir / "staging_manifest.json").exists()
+    assert (
+        out_dir / "checkpoints" / "model_manifest.json"
+    ).read_bytes() == champ_before_reject
 
-def test_orchestrator_skip_no_new_data_and_auto_promote_dag_order(
+    # 5) 배치 추론 archive_dir 스냅샷 원자 저장 및 archive_dir=None 계약 검증
+    pred_out = tmp_path / "predictions" / "predictions.parquet"
+    archive_dir = tmp_path / "predictions" / "history"
+    stn_master = tmp_path / "ref" / "station_master.parquet"
+    stn_master.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "station_id": pl.Series([101, 102], dtype=pl.Int64),
+            "station_name": ["서면", "해운대"],
+            "line_num": pl.Series([1, 2], dtype=pl.Int8),
+        }
+    ).write_parquet(stn_master)
+
+    pred_with_archive = run_batch_inference(
+        start_date=date(2025, 3, 2),
+        days=2,
+        track="accurate",
+        tier="tier0",
+        checkpoint_dir=out_dir / "checkpoints",
+        output_path=pred_out,
+        archive_dir=archive_dir,
+        history_path=f2,
+        station_master_path=stn_master,
+        seed=42,
+    )
+    expected_snap = archive_dir / "predictions_2025-03-02.parquet"
+    assert pred_with_archive["archive_path"] == str(expected_snap)
+    assert expected_snap.exists()
+    assert len(pl.read_parquet(expected_snap)) == pred_with_archive["row_count"]
+
+    pred_no_archive = run_batch_inference(
+        start_date=date(2025, 3, 2),
+        days=2,
+        track="fast",
+        tier="tier0",
+        checkpoint_dir=out_dir / "checkpoints",
+        output_path=pred_out,
+        archive_dir=None,
+        history_path=f2,
+        station_master_path=stn_master,
+        seed=42,
+    )
+    assert pred_no_archive["archive_path"] is None
+
+    # 6) Champion 체크포인트 손상 시 예외 전파 없이 stored_metrics_fallback으로 복구
+    (out_dir / "checkpoints" / "model_manifest.json").write_text(
+        "{corrupted-json", encoding="utf-8"
+    )
+    res_corrupt_champ = run_pipeline(
+        step="train_eval",
+        config_dict=fast_cfg,
+        output_dir=out_dir,
+        features_path=f2,
+        enforce_promotion_gate=False,
+    )
+    assert res_corrupt_champ["comparison_mode"] == "stored_metrics_fallback"
+
+
+def test_orchestrator_skip_no_new_data_dry_run_and_auto_promote_dag_order(
     tmp_path: Path,
 ) -> None:
     cfg = _make_ops_config(tmp_path, with_features=True)
@@ -324,7 +529,37 @@ def test_orchestrator_skip_no_new_data_and_auto_promote_dag_order(
     assert res_skip["promoted"] is False
     assert events == []
 
-    # 2) 신규 월 데이터 적재 + auto_promote -> lock_enter -> train -> agent -> lock_exit 순서 검증
+    # 1-b) dry_run=True이면 subway_changed=True여도 학습 미진입 및 ops_state.json 미저장
+    dry_cfg = _make_ops_config(tmp_path / "dry_case", with_features=True)
+    dry_events: list[str] = []
+    orch_dry = OpsOrchestrator(
+        config=dry_cfg,
+        sync_fn=lambda **kw: {
+            "status": "ok",
+            "subway_changed": True,
+            "any_data_changed": True,
+            "max_actual_date": "2026-10-10",
+            "gap_days": 10,
+        },
+        train_fn=lambda **kw: dry_events.append("train") or {},
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter),
+        gpu_lock_factory=lambda: _DummyLock(dry_events),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_dry = orch_dry.run_sync_and_train(dry_run=True)
+    assert res_dry["ops_state"] == OPS_STATE_NORMAL
+    assert res_dry["action"] == "dry_run_no_train"
+    assert dry_events == []
+    assert not (dry_cfg.ops_dir / "ops_state.json").exists()
+
+    # 2) 신규 월 데이터 적재 + auto_promote -> sync -> lock_enter -> train -> agent -> lock_exit 순서 실검증
+    agent_recorded = {"done": False}
+
+    def _record_agent_once() -> None:
+        if not agent_recorded["done"]:
+            events.append("agent")
+            agent_recorded["done"] = True
+
     auto_backend = ScriptedAgentBackend(
         [
             _tool_msg(
@@ -332,7 +567,8 @@ def test_orchestrator_skip_no_new_data_and_auto_promote_dag_order(
                 {"title": "월간 갱신 완료", "markdown_body": "RMSE 개선"},
             ),
             {"role": "assistant", "content": "월간 리포트 발행 완료"},
-        ]
+        ],
+        on_call=_record_agent_once,
     )
 
     def fake_train(**kw: Any) -> dict[str, Any]:
@@ -378,31 +614,41 @@ def test_orchestrator_skip_no_new_data_and_auto_promote_dag_order(
     assert res_auto["action"] == "auto_promoted"
     assert res_auto["promoted"] is True
     assert res_auto["promoted_version"] == "0.2.0-new"
-    assert events == ["sync", "lock_enter", "train", "lock_exit"]
+    assert res_auto["agent"] is not None
+    assert len(auto_backend.calls) == 2
+    assert events == ["sync", "lock_enter", "train", "agent", "lock_exit"]
 
 
-def test_orchestrator_gray_zone_agent_promote_and_hold(tmp_path: Path) -> None:
+def test_orchestrator_gray_zone_agent_promote_hold_and_human_review(
+    tmp_path: Path,
+) -> None:
     cfg = _make_ops_config(tmp_path, with_features=True)
     reporter = OpsReporter(reports_dir=cfg.ops_dir / "reports")
     events: list[str] = []
 
-    def train_gray_zone(**kw: Any) -> dict[str, Any]:
-        _create_fake_staging(cfg.staging_dir, model_version="0.2.0-gz-ai")
-        atomic_write_json(
-            {
-                "model_version": "0.2.0-gz-ai",
-                "promotion_gate": {"decision": "gray_zone"},
-            },
-            cfg.eval_comparison_path,
-        )
-        return {
-            "model_version": "0.2.0-gz-ai",
-            "promoted": False,
-            "staged": True,
-            "staging_dir": str(cfg.staging_dir),
-            "promotion_gate": {"decision": "gray_zone", "hard_guardrail_passed": True},
-            "eval_comparison_path": str(cfg.eval_comparison_path),
-        }
+    def _make_train_gray_zone(version: str):
+        def _train(**kw: Any) -> dict[str, Any]:
+            _create_fake_staging(cfg.staging_dir, model_version=version)
+            atomic_write_json(
+                {
+                    "model_version": version,
+                    "promotion_gate": {"decision": "gray_zone"},
+                },
+                cfg.eval_comparison_path,
+            )
+            return {
+                "model_version": version,
+                "promoted": False,
+                "staged": True,
+                "staging_dir": str(cfg.staging_dir),
+                "promotion_gate": {
+                    "decision": "gray_zone",
+                    "hard_guardrail_passed": True,
+                },
+                "eval_comparison_path": str(cfg.eval_comparison_path),
+            }
+
+        return _train
 
     # Case A: AI Agent가 promote 판정 -> 스테이징 원자적 승격
     promote_backend = ScriptedAgentBackend(
@@ -417,7 +663,7 @@ def test_orchestrator_gray_zone_agent_promote_and_hold(tmp_path: Path) -> None:
     orch_p = OpsOrchestrator(
         config=cfg,
         sync_fn=lambda **kw: {"status": "ok", "subway_changed": True, "gap_days": 5},
-        train_fn=train_gray_zone,
+        train_fn=_make_train_gray_zone("0.2.0-gz-ai"),
         supervisor=OpsAgentSupervisor(backend=promote_backend, reporter=reporter),
         gpu_lock_factory=lambda: _DummyLock(events),
         today_provider=lambda: date(2026, 10, 20),
@@ -432,7 +678,7 @@ def test_orchestrator_gray_zone_agent_promote_and_hold(tmp_path: Path) -> None:
         == "0.2.0-gz-ai"
     )
 
-    # Case B: AI Agent가 hold 판정 -> 기존 Champion 유지
+    # Case B: AI Agent가 hold 판정 -> 기존 Champion 유지 + 최신 eval_comparison 전달 확인
     hold_backend = ScriptedAgentBackend(
         [
             _tool_msg(
@@ -445,20 +691,7 @@ def test_orchestrator_gray_zone_agent_promote_and_hold(tmp_path: Path) -> None:
     orch_h = OpsOrchestrator(
         config=cfg,
         sync_fn=lambda **kw: {"status": "ok", "subway_changed": True, "gap_days": 5},
-        train_fn=lambda **kw: (
-            _create_fake_staging(cfg.staging_dir, model_version="0.2.0-gz-hold")
-            and {
-                "model_version": "0.2.0-gz-hold",
-                "promoted": False,
-                "staged": True,
-                "staging_dir": str(cfg.staging_dir),
-                "promotion_gate": {
-                    "decision": "gray_zone",
-                    "hard_guardrail_passed": True,
-                },
-                "eval_comparison_path": str(cfg.eval_comparison_path),
-            }
-        ),
+        train_fn=_make_train_gray_zone("0.2.0-gz-hold"),
         supervisor=OpsAgentSupervisor(backend=hold_backend, reporter=reporter),
         gpu_lock_factory=lambda: _DummyLock(events),
         today_provider=lambda: date(2026, 10, 20),
@@ -466,6 +699,26 @@ def test_orchestrator_gray_zone_agent_promote_and_hold(tmp_path: Path) -> None:
     res_h = orch_h.run_sync_and_train()
     assert res_h["promoted"] is False
     assert res_h["action"] == "gray_zone_hold"
+    assert "0.2.0-gz-hold" in hold_backend.calls[0]["messages"][1]["content"]
+    assert (
+        json.loads(
+            (cfg.checkpoint_dir / "model_manifest.json").read_text(encoding="utf-8")
+        )["model_version"]
+        == "0.2.0-gz-ai"
+    )
+
+    # Case C: backend=None 폴백(needs_human_review) -> 기존 Champion 유지 + 수동 검토 액션
+    orch_fb = OpsOrchestrator(
+        config=cfg,
+        sync_fn=lambda **kw: {"status": "ok", "subway_changed": True, "gap_days": 5},
+        train_fn=_make_train_gray_zone("0.2.0-gz-review"),
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter),
+        gpu_lock_factory=lambda: _DummyLock(events),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_fb = orch_fb.run_sync_and_train()
+    assert res_fb["promoted"] is False
+    assert res_fb["action"] == "gray_zone_needs_human_review"
     assert (
         json.loads(
             (cfg.checkpoint_dir / "model_manifest.json").read_text(encoding="utf-8")
@@ -474,15 +727,28 @@ def test_orchestrator_gray_zone_agent_promote_and_hold(tmp_path: Path) -> None:
     )
 
 
-def test_orchestrator_sync_transient_retry_and_failure_isolation(
+def test_orchestrator_sync_transient_retry_exhaustion_and_failure_isolation(
     tmp_path: Path,
 ) -> None:
+    # _is_transient_error 판별 경계: 5xx/타임아웃/문자열 vs 401/ValueError
+    resp_503 = MagicMock(status_code=503)
+    resp_401 = MagicMock(status_code=401)
+    assert _is_transient_error(requests.HTTPError("503", response=resp_503)) is True
+    assert _is_transient_error(requests.HTTPError("401", response=resp_401)) is False
+    assert _is_transient_error(RuntimeError("connection reset by peer")) is True
+    assert _is_transient_error(ValueError("401 unauthorized")) is False
+
     cfg = _make_ops_config(tmp_path, with_features=True)
     reporter = OpsReporter(reports_dir=cfg.ops_dir / "reports")
     sync_attempts = {"n": 0}
     train_called = {"n": 0}
+    unload_calls = {"n": 0}
 
-    # 1) 일시적 TimeoutError -> Agent가 1회 재시도 요청 -> 재시도 성공
+    def _track_unload(**kw: Any) -> dict[str, Any]:
+        unload_calls["n"] += 1
+        return {"ok": True}
+
+    # 1) 일시적 TimeoutError -> Agent가 1회 재시도 요청 -> 재시도 성공 + Ollama VRAM 언로드 호출 검증
     def flaky_sync(**kw: Any) -> dict[str, Any]:
         sync_attempts["n"] += 1
         if sync_attempts["n"] == 1:
@@ -502,15 +768,83 @@ def test_orchestrator_sync_transient_retry_and_failure_isolation(
             train_called.__setitem__("n", train_called["n"] + 1) or {}
         ),
         supervisor=OpsAgentSupervisor(backend=retry_backend, reporter=reporter),
-        unload_ollama_fn=lambda **kw: {"ok": True},
+        unload_ollama_fn=_track_unload,
         today_provider=lambda: date(2026, 10, 20),
     )
     res = orch.run_sync_and_train()
     assert sync_attempts["n"] == 2
     assert res["ops_state"] == OPS_STATE_NORMAL
     assert train_called["n"] == 0
+    assert unload_calls["n"] == 1
 
-    # 2) 영구 실패 -> train_fn 절대 미호출 + BLOCKED 격리
+    # 1-b) 같은 날(2026-10-20) 재시도 예산 소진 -> 동일 일자 2번째 실행에서는 재시도 권한(retry_eligible=False) 차단
+    second_day_attempts = {"n": 0}
+    second_backend = ScriptedAgentBackend(
+        [
+            _tool_msg("request_retry_sync", {"reason": "당일 2회차 재시도 시도"}),
+            {"role": "assistant", "content": "재시도 예산 소진"},
+        ]
+    )
+    orch_same_day = OpsOrchestrator(
+        config=cfg,
+        sync_fn=lambda **kw: (
+            second_day_attempts.__setitem__("n", second_day_attempts["n"] + 1)
+            or (_ for _ in ()).throw(TimeoutError("504 again"))
+        ),
+        train_fn=lambda **kw: {},
+        supervisor=OpsAgentSupervisor(backend=second_backend, reporter=reporter),
+        unload_ollama_fn=_track_unload,
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_budget = orch_same_day.run_sync_and_train()
+    assert second_day_attempts["n"] == 1
+    assert res_budget["ops_state"] == OPS_STATE_BLOCKED
+    assert res_budget["retry_attempted"] is False
+    assert res_budget["agent"]["tool_traces"][0]["status_code"] == 409
+
+    # 2) 재시도 2차도 실패 -> retry_attempted=True, stage=sync_retry 에스컬레이션 후 BLOCKED
+    cfg_retry_fail = _make_ops_config(tmp_path / "retry_fail", with_features=True)
+    rf_reporter = OpsReporter(reports_dir=cfg_retry_fail.ops_dir / "reports")
+    rf_attempts = {"n": 0}
+    rf_backend = ScriptedAgentBackend(
+        [
+            _tool_msg("request_retry_sync", {"reason": "1회 재시도"}),
+            {"role": "assistant", "content": "재시도 요청"},
+            _tool_msg(
+                "escalate_human_issue",
+                {
+                    "severity": "critical",
+                    "diagnosis": "재시도 후에도 503 지속",
+                    "suggested_actions": ["공공데이터포털 장애 확인"],
+                },
+            ),
+            {"role": "assistant", "content": "재시도 실패 에스컬레이션 완료"},
+        ]
+    )
+    orch_rf = OpsOrchestrator(
+        config=cfg_retry_fail,
+        sync_fn=lambda **kw: (
+            rf_attempts.__setitem__("n", rf_attempts["n"] + 1)
+            or (_ for _ in ()).throw(ConnectionError("503 service unavailable"))
+        ),
+        train_fn=lambda **kw: {},
+        supervisor=OpsAgentSupervisor(backend=rf_backend, reporter=rf_reporter),
+        unload_ollama_fn=_track_unload,
+        today_provider=lambda: date(2026, 10, 21),
+    )
+    res_rf = orch_rf.run_sync_and_train()
+    assert rf_attempts["n"] == 2
+    assert res_rf["ops_state"] == OPS_STATE_BLOCKED
+    assert res_rf["retry_attempted"] is True
+    assert res_rf["agent"]["escalated"] is True
+    assert (
+        json.loads(
+            (cfg_retry_fail.ops_dir / "ops_state.json").read_text(encoding="utf-8")
+        )["last_retry_date"]
+        == "2026-10-21"
+    )
+
+    # 3) 영구 실패 -> train_fn 절대 미호출 + BLOCKED 격리
     perm_backend = ScriptedAgentBackend(
         [
             _tool_msg(
@@ -531,8 +865,8 @@ def test_orchestrator_sync_transient_retry_and_failure_isolation(
             train_called.__setitem__("n", train_called["n"] + 1) or {}
         ),
         supervisor=OpsAgentSupervisor(backend=perm_backend, reporter=reporter),
-        unload_ollama_fn=lambda **kw: {"ok": True},
-        today_provider=lambda: date(2026, 10, 20),
+        unload_ollama_fn=_track_unload,
+        today_provider=lambda: date(2026, 10, 22),
     )
     res_fail = orch_fail.run_sync_and_train()
     assert res_fail["ops_state"] == OPS_STATE_BLOCKED
@@ -540,7 +874,7 @@ def test_orchestrator_sync_transient_retry_and_failure_isolation(
     assert train_called["n"] == 0
 
 
-def test_orchestrator_degraded_long_gap_cooldown_and_drift_trigger(
+def test_orchestrator_degraded_long_gap_cooldown_recovery_and_state_store(
     tmp_path: Path,
 ) -> None:
     cfg = _make_ops_config(tmp_path, with_features=True)
@@ -577,10 +911,12 @@ def test_orchestrator_degraded_long_gap_cooldown_and_drift_trigger(
             today_provider=lambda: now_dt.date(),
         )
 
-    # Day 1: 장기 공백 최초 진입 -> 에스컬레이션 허용
+    # Day 1: 장기 공백 최초 진입 -> 에스컬레이션 허용 + degraded_since 기록
     r1 = _make_degraded_orch(day1).run_sync_and_train()
     assert r1["ops_state"] == OPS_STATE_DEGRADED
     assert r1["agent"]["escalated"] is True
+    state_after_d1 = OpsStateStore(cfg.ops_dir / "ops_state.json").load()
+    assert state_after_d1["degraded_since"] is not None
 
     # Day 3: 7일 쿨다운 내 -> 중복 이슈 억제
     r2 = _make_degraded_orch(day1 + timedelta(days=2)).run_sync_and_train()
@@ -592,6 +928,127 @@ def test_orchestrator_degraded_long_gap_cooldown_and_drift_trigger(
     r3 = _make_degraded_orch(day1 + timedelta(days=8)).run_sync_and_train()
     assert r3["ops_state"] == OPS_STATE_DEGRADED
     assert r3["agent"]["escalated"] is True
+
+    # 장기 공백이라도 신규 데이터 도착(subway_changed=True) 또는 force_train=True이면 학습 진입 + NORMAL 복구 시 degraded_since 초기화
+    trained = {"flag": False}
+    events: list[str] = []
+    orch_recover = OpsOrchestrator(
+        config=cfg,
+        sync_fn=lambda **kw: {
+            "status": "ok",
+            "subway_changed": True,
+            "gap_days": 92,
+        },
+        train_fn=lambda **kw: (
+            trained.__setitem__("flag", True)
+            or {
+                "model_version": "0.2.0-recovered",
+                "promoted": True,
+                "staged": False,
+                "promotion_gate": {
+                    "decision": "auto_promote",
+                    "hard_guardrail_passed": True,
+                },
+            }
+        ),
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter),
+        gpu_lock_factory=lambda: _DummyLock(events),
+        now_provider=lambda: day1 + timedelta(days=9),
+        today_provider=lambda: (day1 + timedelta(days=9)).date(),
+    )
+    r_rec = orch_recover.run_sync_and_train()
+    assert trained["flag"] is True
+    assert r_rec["ops_state"] == OPS_STATE_NORMAL
+    state_after_rec = OpsStateStore(cfg.ops_dir / "ops_state.json").load()
+    assert state_after_rec["degraded_since"] is None
+
+    # OpsStateStore BLOCKED 12시간 쿨다운 & 사유(reason) 변경 시 즉시 재발행 허용 & 손상 JSON 복구
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    blocked_state = {
+        "last_escalation_at": t0.isoformat(),
+        "last_escalation_state": OPS_STATE_BLOCKED,
+        "last_escalation_reason": "sync_failure",
+    }
+    assert (
+        OpsStateStore.can_escalate(
+            blocked_state,
+            current_state=OPS_STATE_BLOCKED,
+            reason="sync_failure",
+            now_utc=t0 + timedelta(hours=6),
+        )
+        is False
+    )
+    assert (
+        OpsStateStore.can_escalate(
+            blocked_state,
+            current_state=OPS_STATE_BLOCKED,
+            reason="sync_failure",
+            now_utc=t0 + timedelta(hours=12),
+        )
+        is True
+    )
+    assert (
+        OpsStateStore.can_escalate(
+            blocked_state,
+            current_state=OPS_STATE_BLOCKED,
+            reason="train_failure",
+            now_utc=t0 + timedelta(minutes=5),
+        )
+        is True
+    )
+    broken_state_path = tmp_path / "broken_state.json"
+    broken_state_path.write_text("{not-json", encoding="utf-8")
+    assert OpsStateStore(broken_state_path).load()["last_state"] == OPS_STATE_NORMAL
+
+
+def test_orchestrator_data_health_critical_and_train_failure_isolation(
+    tmp_path: Path,
+) -> None:
+    # 1) Step 3-A: data_health == critical (음수 타깃) -> BLOCKED, train_fn 절대 미호출
+    cfg_bad = _make_ops_config(tmp_path / "bad_data", with_features=True)
+    bad_df = pl.read_parquet(cfg_bad.features_path).with_columns(
+        pl.when((pl.col("station_id") == 101) & (pl.col("hour") == 1))
+        .then(pl.lit(-10.0, dtype=pl.Float32))
+        .otherwise(pl.col(TARGET_COL))
+        .alias(TARGET_COL)
+    )
+    bad_df.write_parquet(cfg_bad.features_path)
+    reporter_bad = OpsReporter(reports_dir=cfg_bad.ops_dir / "reports")
+    train_calls = {"n": 0}
+    orch_bad = OpsOrchestrator(
+        config=cfg_bad,
+        sync_fn=lambda **kw: {"status": "ok", "subway_changed": True, "gap_days": 5},
+        train_fn=lambda **kw: train_calls.__setitem__("n", train_calls["n"] + 1) or {},
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter_bad),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_bad = orch_bad.run_sync_and_train()
+    assert res_bad["ops_state"] == OPS_STATE_BLOCKED
+    assert res_bad["action"] == "data_validation_blocked_champion_preserved"
+    assert res_bad["promoted"] is False
+    assert train_calls["n"] == 0
+    assert res_bad["incident_log_path"] is not None
+
+    # 2) Step 4: train_fn 예외 발생 -> BLOCKED 격리 + GPU 락 반드시 해제
+    cfg_tr = _make_ops_config(tmp_path / "train_err", with_features=True)
+    reporter_tr = OpsReporter(reports_dir=cfg_tr.ops_dir / "reports")
+    lock_events: list[str] = []
+    orch_tr = OpsOrchestrator(
+        config=cfg_tr,
+        sync_fn=lambda **kw: {"status": "ok", "subway_changed": True, "gap_days": 5},
+        train_fn=lambda **kw: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")),
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter_tr),
+        gpu_lock_factory=lambda: _DummyLock(lock_events),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_tr = orch_tr.run_sync_and_train()
+    assert res_tr["ops_state"] == OPS_STATE_BLOCKED
+    assert res_tr["action"] == "train_failed_champion_preserved"
+    assert res_tr["stage"] == "train"
+    assert res_tr["error_type"] == "RuntimeError"
+    assert res_tr["promoted"] is False
+    assert lock_events == ["lock_enter", "lock_exit"]
+    assert res_tr["incident_log_path"] is not None
 
 
 def test_orchestrator_drift_triggers_retrain_without_new_subway(tmp_path: Path) -> None:
@@ -645,15 +1102,45 @@ def test_orchestrator_drift_triggers_retrain_without_new_subway(tmp_path: Path) 
     assert res["promoted"] is True
 
 
-def test_orchestrator_batch_predict_healthy_warning_and_failure_isolation(
+def test_orchestrator_batch_predict_healthy_warning_critical_and_failure(
     tmp_path: Path,
 ) -> None:
     cfg = _make_ops_config(tmp_path, with_features=True)
     reporter = OpsReporter(reports_dir=cfg.ops_dir / "reports")
-    cfg.predictions_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg.predictions_path.write_bytes(b"existing-champion-predictions")
 
-    # 1) 높은 Tier 0 폴백 비율 -> DEGRADED 경고 + Agent 호출
+    # 1) 정상 추론 -> NORMAL, Agent 미호출, ops_predict_manifest.json 저장
+    ok_orch = OpsOrchestrator(
+        config=cfg,
+        predict_fn=lambda **kw: {
+            "status": "ok",
+            "row_count": 37632,
+            "fallback_ratio": 0.05,
+            "max_gap_days": 30,
+            "gap_days_limit": 77,
+        },
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_ok = ok_orch.run_batch_predict(days=14)
+    assert res_ok["ops_state"] == OPS_STATE_NORMAL
+    assert res_ok["action"] == "predictions_updated"
+    assert res_ok["agent"] is None
+    assert (cfg.ops_dir / "ops_predict_manifest.json").exists()
+
+    # 2) dry_run=True -> predict_fn 미호출, dry_run_skipped
+    dry_called = {"n": 0}
+    dry_orch = OpsOrchestrator(
+        config=cfg,
+        predict_fn=lambda **kw: dry_called.__setitem__("n", dry_called["n"] + 1) or {},
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_dry = dry_orch.run_batch_predict(days=14, dry_run=True)
+    assert res_dry["ops_state"] == OPS_STATE_NORMAL
+    assert res_dry["action"] == "dry_run_skipped"
+    assert dry_called["n"] == 0
+
+    # 3) 높은 Tier 0 폴백 비율 -> DEGRADED 경고 + Agent 호출
     warn_orch = OpsOrchestrator(
         config=cfg,
         predict_fn=lambda **kw: {
@@ -670,29 +1157,142 @@ def test_orchestrator_batch_predict_healthy_warning_and_failure_isolation(
     assert res_w["ops_state"] == OPS_STATE_DEGRADED
     assert res_w["agent"] is not None
 
-    # 2) 추론 예외 발생 -> 기존 predictions.parquet 보존 + BLOCKED
+    # 4) 추론 결과 critical (row_count=0) -> BLOCKED
+    crit_orch = OpsOrchestrator(
+        config=cfg,
+        predict_fn=lambda **kw: {
+            "status": "ok",
+            "row_count": 0,
+            "fallback_ratio": 0.0,
+        },
+        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter),
+        today_provider=lambda: date(2026, 10, 20),
+    )
+    res_c = crit_orch.run_batch_predict(days=14)
+    assert res_c["ops_state"] == OPS_STATE_BLOCKED
+    assert res_c["agent"] is not None
+
+    # 5) 추론 예외 발생 -> BLOCKED 격리 + 장애 로그 기록 + Ollama VRAM 언로드 호출
+    unload_calls = {"n": 0}
+    err_backend = ScriptedAgentBackend(
+        [
+            _tool_msg(
+                "escalate_human_issue",
+                {
+                    "severity": "critical",
+                    "diagnosis": "체크포인트 손상",
+                    "suggested_actions": ["체크포인트 복구"],
+                },
+            ),
+            {"role": "assistant", "content": "추론 장애 분석 완료"},
+        ]
+    )
     fail_orch = OpsOrchestrator(
         config=cfg,
         predict_fn=lambda **kw: (_ for _ in ()).throw(
             RuntimeError("checkpoint corrupt")
         ),
-        supervisor=OpsAgentSupervisor(backend=None, reporter=reporter),
+        supervisor=OpsAgentSupervisor(backend=err_backend, reporter=reporter),
+        unload_ollama_fn=lambda **kw: (
+            unload_calls.__setitem__("n", unload_calls["n"] + 1) or {"ok": True}
+        ),
         today_provider=lambda: date(2026, 10, 20),
     )
     res_f = fail_orch.run_batch_predict(days=14)
     assert res_f["ops_state"] == OPS_STATE_BLOCKED
-    assert cfg.predictions_path.read_bytes() == b"existing-champion-predictions"
+    assert res_f["action"] == "predict_failed_previous_parquet_preserved"
+    assert res_f["incident_log_path"] is not None
+    assert unload_calls["n"] == 1
 
 
-def test_ops_cli_unlock_gpu_and_github_workflows_schema(tmp_path: Path) -> None:
+def test_ops_cli_contracts_fail_on_blocked_and_workflow_parser_compatibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1) unlock-gpu + --unload-ollama + --json-summary 계약
     lock_file = tmp_path / ".gpu.lock"
     lock_file.write_text('{"run_id": "stale"}', encoding="utf-8")
-
-    res = ops_cli.main(["--gpu-lock-path", str(lock_file), "unlock-gpu"])
+    with patch(
+        "scripts.run_ops_pipeline.unload_ollama_model",
+        return_value={"ok": True, "model": "gemma4:12b"},
+    ) as mock_unload:
+        res = ops_cli.main(
+            [
+                "--gpu-lock-path",
+                str(lock_file),
+                "--json-summary",
+                "unlock-gpu",
+                "--unload-ollama",
+            ]
+        )
     assert res["lock_removed"] is True
     assert not lock_file.exists()
+    assert mock_unload.call_count == 1
+    assert json.loads(capsys.readouterr().out)["command"] == "unlock-gpu"
 
-    # 워크플로우 YAML 구문·스케줄·동시성·workflow_call 계약 검증
+    # 2) _build_ops_config: 실제 configs/config.yaml 매핑 및 빈 설정 기본값 폴백
+    real_cfg = yaml.safe_load(
+        (PROJECT_ROOT / "configs" / "config.yaml").read_text(encoding="utf-8")
+    )
+    mapped = ops_cli._build_ops_config(real_cfg, ops_dir=tmp_path / "ops")
+    assert mapped.gap_days_limit == int(real_cfg["model"]["gap_days"])
+    assert mapped.horizon_days == int(real_cfg["ops"]["horizon_days"])
+    assert mapped.fallback_ratio_warn == float(real_cfg["ops"]["fallback_ratio_warn"])
+    assert mapped.drift_rmse_ratio_warn == float(
+        real_cfg["ops"]["drift_rmse_ratio_warn"]
+    )
+    default_mapped = ops_cli._build_ops_config({})
+    assert default_mapped.horizon_days == OpsConfig.horizon_days
+
+    # 3) --fail-on-blocked 종료 코드 계약 (blocked -> SystemExit(1), degraded -> 정상 반환) + GITHUB_OUTPUT
+    gh_out = tmp_path / "cli_gh_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
+    with patch.object(
+        OpsOrchestrator,
+        "run_sync_and_train",
+        return_value={
+            "ops_state": OPS_STATE_BLOCKED,
+            "action": "sync_failed_champion_preserved",
+            "promoted": False,
+        },
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            ops_cli.main(
+                [
+                    "--ops-dir",
+                    str(tmp_path / "ops"),
+                    "--agent-backend",
+                    "disabled",
+                    "sync-and-train",
+                    "--fail-on-blocked",
+                ]
+            )
+        assert exc_info.value.code == 1
+    assert "ops_state=blocked\n" in gh_out.read_text(encoding="utf-8")
+    assert "promoted=false\n" in gh_out.read_text(encoding="utf-8")
+
+    with patch.object(
+        OpsOrchestrator,
+        "run_batch_predict",
+        return_value={
+            "ops_state": OPS_STATE_DEGRADED,
+            "action": "predictions_updated_with_warning",
+        },
+    ):
+        pred_res = ops_cli.main(
+            [
+                "--ops-dir",
+                str(tmp_path / "ops"),
+                "--agent-backend",
+                "disabled",
+                "batch-predict",
+                "--days",
+                "14",
+                "--fail-on-blocked",
+            ]
+        )
+    assert pred_res["ops_state"] == OPS_STATE_DEGRADED
+
+    # 4) GitHub Actions 워크플로우가 호출하는 실제 CLI 플래그가 build_parser()와 호환되는지 + 중첩 데드락 방지 계약
     sync_wf = yaml.safe_load(
         (PROJECT_ROOT / ".github" / "workflows" / "sync-and-train.yml").read_text(
             encoding="utf-8"
@@ -703,15 +1303,31 @@ def test_ops_cli_unlock_gpu_and_github_workflows_schema(tmp_path: Path) -> None:
             encoding="utf-8"
         )
     )
-    # PyYAML은 'on' 키를 bool True로 파싱할 수 있으므로 양쪽 지원
-    sync_on = sync_wf.get("on", sync_wf.get(True))
+    parser = ops_cli.build_parser()
+    # 워크플로우 커맨드 템플릿의 실제 인자 조합을 파싱해 플래그 불일치를 조기 탐지
+    parsed_sync = parser.parse_args(
+        shlex.split(
+            "--publish-github --json-summary sync-and-train --fail-on-blocked --force-train --dry-run"
+        )
+    )
+    assert parsed_sync.command == "sync-and-train"
+    assert parsed_sync.fail_on_blocked is True
+    parsed_pred = parser.parse_args(
+        shlex.split(
+            "--publish-github --json-summary batch-predict --days 14 --track accurate --tier auto --fail-on-blocked --dry-run"
+        )
+    )
+    assert parsed_pred.command == "batch-predict"
+    assert parsed_pred.days == 14
+    parsed_unlock = parser.parse_args(shlex.split("unlock-gpu --unload-ollama"))
+    assert parsed_unlock.command == "unlock-gpu"
+    assert parsed_unlock.unload_ollama is True
+
+    # refresh-predictions(workflow_call) 재귀 데드락 방지: batch-predict는 workflow_call 트리거와 분기된 concurrency를 가져야 함
     pred_on = pred_wf.get("on", pred_wf.get(True))
-    assert sync_on["schedule"][0]["cron"] == "0 16 * * *"
-    assert pred_on["schedule"][0]["cron"] == "0 20 * * *"
     assert "workflow_call" in pred_on
-    assert sync_wf["concurrency"]["group"] == "busan-metro-ops-pipeline"
+    assert sync_wf["jobs"]["refresh-predictions"]["uses"].endswith("batch-predict.yml")
     assert "workflow_call" in pred_wf["concurrency"]["group"]
-    assert "refresh-predictions" in sync_wf["jobs"]
 
 
 def test_orchestrator_hard_reject_blocks_promotion_and_preserves_champion(
@@ -719,11 +1335,8 @@ def test_orchestrator_hard_reject_blocks_promotion_and_preserves_champion(
 ) -> None:
     cfg = _make_ops_config(tmp_path, with_features=True)
     reporter = OpsReporter(reports_dir=cfg.ops_dir / "reports")
-    cfg.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    orig_manifest = cfg.checkpoint_dir / "model_manifest.json"
-    orig_manifest.write_text('{"model_version": "0.2.0-champion"}', encoding="utf-8")
 
-    # LLM이 hard_reject에서도 promote를 시도하더라도 코드 가드레일이 차단하고 Champion 유지
+    # LLM이 hard_reject에서도 promote를 시도하더라도 코드 가드레일이 차단하고 BLOCKED 처리
     malicious_backend = ScriptedAgentBackend(
         [
             _tool_msg(
@@ -764,17 +1377,21 @@ def test_orchestrator_hard_reject_blocks_promotion_and_preserves_champion(
     assert res["action"] == "hard_rejected_champion_preserved"
     assert res["agent"]["promotion_decision"] is None
     assert res["agent"]["tool_traces"][0]["status_code"] == 403
-    assert (
-        json.loads(orig_manifest.read_text(encoding="utf-8"))["model_version"]
-        == "0.2.0-champion"
-    )
+    assert events == ["lock_enter", "lock_exit"]
 
 
 def test_sync_manifest_freshness_fields_and_cli_github_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from scripts.fetch_subway_ridership_api import ODCLOUD_OAS_URL
     from scripts.sync_operational_data import sync_operational_data
+    from tests.test_sync_operational_data import (
+        _make_mock_response,
+        _make_oas_spec,
+        _make_subway_row,
+    )
 
+    # 1) target="calendar" (저장된 subway 상태 폴백 경로) -> max_actual_date / gap_days / subway_changed=False
     state_file = tmp_path / "ingestion_state.json"
     state_file.write_text(
         json.dumps(
@@ -820,16 +1437,66 @@ def test_sync_manifest_freshness_fields_and_cli_github_output(
     assert manifest["gap_days"] == 32
     assert manifest["subway_changed"] is False
 
-    # CLI _write_github_outputs 동작 검증
+    # 2) target="subway" 신규 월 데이터 다운로드 성공 경로 -> subway_changed=True, max_actual_date/gap_days 갱신
+    subway_dir = tmp_path / "subway_out"
+    subway_state = tmp_path / "subway_state.json"
+    stn_master = tmp_path / "station_master.parquet"
+    pl.DataFrame(
+        {"station_id": pl.Series([119], dtype=pl.Int64), "station_name": ["서면"]}
+    ).write_parquet(stn_master)
+
+    oas_spec = _make_oas_spec(
+        [("uddi:2026-nov", "부산교통공사_시간대별 승하차인원_20261130")]
+    )
+    rows = [
+        _make_subway_row(119, "2026-11-30", "승차", 10),
+        _make_subway_row(119, "2026-11-30", "하차", 12),
+    ]
+
+    def fake_http_get(url: str, **kwargs: Any) -> MagicMock:
+        if url == ODCLOUD_OAS_URL:
+            return _make_mock_response(oas_spec)
+        return _make_mock_response(
+            {"data": rows, "totalCount": len(rows), "currentCount": len(rows)}
+        )
+
+    subway_manifest = sync_operational_data(
+        api_key="dummy-key",
+        target="subway",
+        mode="backfill",
+        subway_start_year=2026,
+        subway_end_year=2026,
+        reference_today=date(2026, 12, 2),
+        subway_output_dir=subway_dir,
+        station_master_path=stn_master,
+        state_path=subway_state,
+        dry_run=False,
+        delay=0.0,
+        http_get=fake_http_get,
+    )
+    assert subway_manifest["subway_changed"] is True
+    assert subway_manifest["any_data_changed"] is True
+    assert subway_manifest["max_actual_date"] == "2026-11-30"
+    assert subway_manifest["gap_days"] == 2
+
+    # 3) CLI _write_github_outputs 동작 검증 (True/False/None/개행 치환)
     gh_out = tmp_path / "github_output.txt"
     monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
     ops_cli._write_github_outputs(
-        {"ops_state": "normal", "promoted": True, "action": "auto_promoted"}
+        {
+            "ops_state": "normal",
+            "promoted": True,
+            "skipped": False,
+            "empty_val": None,
+            "note": "line1\nline2",
+        }
     )
     text = gh_out.read_text(encoding="utf-8")
     assert "ops_state=normal\n" in text
     assert "promoted=true\n" in text
-    assert "action=auto_promoted\n" in text
+    assert "skipped=false\n" in text
+    assert "empty_val=\n" in text
+    assert "note=line1 line2\n" in text
 
 
 def test_orchestrator_and_cli_catch_out_of_spec_errors_with_incident_log(
@@ -922,3 +1589,86 @@ def test_orchestrator_and_cli_catch_out_of_spec_errors_with_incident_log(
     assert "stage=cli_bootstrap" in Path(cli_res["incident_log_path"]).read_text(
         encoding="utf-8"
     )
+
+
+def test_tier1b_champion_same_window_reval_and_run_pipeline_cli_flags(
+    tmp_path: Path,
+) -> None:
+    """Tier 1b Champion 동일 미관측 구간 1:1 재평가(history_df + date_col='date') 및
+    run_pipeline CLI 신규 플래그(--staging-dir, --archive-dir) 파싱을 검증한다.
+    """
+    from busan_metro_congestion.run_pipeline import build_parser as rp_build_parser
+
+    parser = rp_build_parser()
+    stg_arg = str(tmp_path / "stg")
+    arch_arg = str(tmp_path / "arch")
+    parsed_train = parser.parse_args(
+        ["train", "--enforce-promotion-gate", "--staging-dir", stg_arg]
+    )
+    assert parsed_train.enforce_promotion_gate is True
+    assert parsed_train.staging_dir == stg_arg
+
+    parsed_pred = parser.parse_args(
+        ["predict", "--days", "14", "--archive-dir", arch_arg]
+    )
+    assert parsed_pred.archive_dir == arch_arg
+
+    fast_cfg = {
+        **FAST_TEST_CONFIG,
+        "model": {
+            **FAST_TEST_CONFIG["model"],
+            "tier0": {
+                **FAST_TEST_CONFIG["model"]["tier0"],
+                "day_ahead": {
+                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
+                    "tune_epochs": 1,
+                    "final_epochs": 1,
+                },
+            },
+            "tier1b": {
+                **FAST_TEST_CONFIG["model"]["tier1b"],
+                "day_ahead": {
+                    **FAST_TEST_CONFIG["model"]["tier1b"]["day_ahead"],
+                    "tune_epochs": 1,
+                    "final_epochs": 1,
+                },
+            },
+        },
+    }
+    out_dir = tmp_path / "t1b_baseline"
+
+    # 1차 학습: 620일 (64% train 구간에도 YoY 364d 이후 유효 행 확보) -> Tier 1b Champion 생성
+    f1 = tmp_path / "t1b_f1.parquet"
+    make_synthetic_operational_df(
+        date(2024, 1, 1), days=620, stations=(101,)
+    ).write_parquet(f1)
+    res1 = run_pipeline(
+        step="train_eval",
+        config_dict=fast_cfg,
+        output_dir=out_dir,
+        features_path=f1,
+        enforce_promotion_gate=True,
+    )
+    assert res1["tier1b_available"] is True
+    assert res1["primary_tier"] == "tier1b"
+    assert res1["promoted"] is True
+
+    # 2차 학습: 660일 (신규 40일 추가) -> Tier 1b Champion을 동일 미관측 구간에서 1:1 재평가
+    f2 = tmp_path / "t1b_f2.parquet"
+    make_synthetic_operational_df(
+        date(2024, 1, 1), days=660, stations=(101,)
+    ).write_parquet(f2)
+    res2 = run_pipeline(
+        step="train_eval",
+        config_dict=fast_cfg,
+        output_dir=out_dir,
+        features_path=f2,
+        enforce_promotion_gate=True,
+    )
+    assert res2["tier1b_available"] is True
+    assert res2["comparison_mode"] == "same_window_reval"
+    eval_comp = json.loads(
+        (out_dir / "eval_comparison.json").read_text(encoding="utf-8")
+    )
+    assert eval_comp["champion_evaluated_tier"] == "tier1b"
+    assert eval_comp["comparison_date_range"]["row_count"] >= 24

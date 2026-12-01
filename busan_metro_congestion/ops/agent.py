@@ -253,6 +253,10 @@ class OllamaAgentBackend:
                         f"Ollama server error: HTTP {resp.status_code}",
                         response=resp,
                     )
+                if 400 <= resp.status_code < 500:
+                    raise AgentBackendUnavailableError(
+                        f"Ollama client error: HTTP {resp.status_code}"
+                    )
                 resp.raise_for_status()
                 body = resp.json()
                 message = body.get("message") if isinstance(body, dict) else None
