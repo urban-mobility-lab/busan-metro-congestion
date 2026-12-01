@@ -64,6 +64,8 @@ VALID_LINE_NUMS = frozenset({1, 2, 3, 4})
 DEFAULT_CHECKPOINT_DIR = ARTIFACTS_DIR / "baseline" / "checkpoints"
 DEFAULT_PREDICTIONS_PATH = ARTIFACTS_DIR / "predictions" / "predictions.parquet"
 DEFAULT_HISTORY_PATH = FEATURES_DATA_DIR / "metro_features_operational.parquet"
+ACTIVE_CHECKPOINT_POINTER = "active_checkpoint.json"
+RUN_DIR_PREFIX = "run_"
 
 PREDICTION_SCHEMA: dict[str, pl.DataType] = {
     "station_id": pl.Int64,
@@ -79,9 +81,113 @@ PREDICTION_SCHEMA: dict[str, pl.DataType] = {
 PREDICTION_COLUMNS: list[str] = list(PREDICTION_SCHEMA.keys())
 
 
-def get_checkpoint_paths(checkpoint_dir: Path | str) -> dict[str, Path]:
+def allocate_run_dir(
+    root_dir: Path | str,
+    *,
+    run_date: date | None = None,
+) -> tuple[Path, str, int]:
+    """
+    날짜별·시행횟수별 디렉터리(`<root_dir>/YYYY-MM-DD/run_NNN`)를 원자적으로 생성한다.
+    동일 날짜에 여러 번 실행되거나 동시 진입해도 기존 폴더를 덮어쓰지 않고 순번을 증가시킨다.
+    """
+    eff_date = run_date or datetime.now(KST).date()
+    date_str = eff_date.isoformat()
+    date_dir = Path(root_dir) / date_str
+    date_dir.mkdir(parents=True, exist_ok=True)
+
+    max_idx = 0
+    for child in date_dir.iterdir():
+        if child.is_dir() and child.name.startswith(RUN_DIR_PREFIX):
+            suffix = child.name[len(RUN_DIR_PREFIX) :]
+            if suffix.isdigit():
+                max_idx = max(max_idx, int(suffix))
+
+    idx = max_idx + 1
+    while True:
+        candidate = date_dir / f"{RUN_DIR_PREFIX}{idx:03d}"
+        try:
+            os.makedirs(candidate, exist_ok=False)
+            return candidate, date_str, idx
+        except FileExistsError:
+            idx += 1
+
+
+def resolve_checkpoint_dir(checkpoint_dir: Path | str) -> Path:
+    """
+    체크포인트 루트의 `active_checkpoint.json` 포인터가 있으면 활성 날짜·시행 폴더를 반환하고,
+    직접 시행 폴더나 레거시 플랫 체크포인트 디렉터리이면 그대로 반환한다.
+    """
+    base = Path(checkpoint_dir)
+    pointer_path = base / ACTIVE_CHECKPOINT_POINTER
+    if not pointer_path.exists():
+        return base
+
+    try:
+        payload = json.loads(pointer_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"활성 체크포인트 포인터({pointer_path})가 손상되었습니다: {exc}"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"활성 체크포인트 포인터({pointer_path}) 형식이 올바르지 않습니다."
+        )
+    active_rel = str(payload.get("active_dir") or "").strip()
+    if not active_rel:
+        raise ValueError(
+            f"활성 체크포인트 포인터({pointer_path})에 'active_dir'가 비어 있습니다."
+        )
+
+    base_resolved = base.resolve()
+    target = base / active_rel
+    target_resolved = target.resolve()
+    try:
+        target_resolved.relative_to(base_resolved)
+    except ValueError as exc:
+        raise ValueError(
+            f"활성 체크포인트 경로가 루트 디렉터리 외부를 가리킵니다: '{active_rel}'"
+        ) from exc
+    return target
+
+
+def write_active_checkpoint_pointer(
+    checkpoint_root: Path | str,
+    active_run_dir: Path | str,
+    *,
+    model_version: str,
+    primary_tier: str | None = None,
+    run_date: str | None = None,
+    run_index: int | None = None,
+    updated_at: str | None = None,
+) -> Path:
+    """체크포인트 루트에 활성 날짜·시행 폴더를 가리키는 포인터 JSON을 원자적으로 기록한다."""
+    root = Path(checkpoint_root)
+    run_path = Path(active_run_dir)
+    rel_dir = run_path.resolve().relative_to(root.resolve()).as_posix()
+    payload: dict[str, Any] = {
+        "active_dir": rel_dir,
+        "model_version": model_version,
+        "primary_tier": primary_tier,
+        "run_date": run_date,
+        "run_index": run_index,
+        "updated_at": updated_at
+        or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+    }
+    return atomic_write_json(payload, root / ACTIVE_CHECKPOINT_POINTER)
+
+
+def get_checkpoint_paths(
+    checkpoint_dir: Path | str,
+    *,
+    resolve_active: bool = True,
+) -> dict[str, Path]:
     """2-Tier 운영 체크포인트·인코더·매니페스트 표준 파일 경로를 반환합니다."""
-    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir = (
+        resolve_checkpoint_dir(checkpoint_dir)
+        if resolve_active
+        else Path(checkpoint_dir)
+    )
     return {
         "target_encoder": ckpt_dir / "station_target_encoder.parquet",
         "profile_encoder": ckpt_dir / "station_profiles.parquet",
@@ -598,7 +704,8 @@ def load_inference_artifacts(
             f"지원하지 않는 추론 트랙입니다: '{track}'. ({', '.join(SUPPORTED_TRACKS)} 중 선택)"
         )
 
-    paths = get_checkpoint_paths(checkpoint_dir)
+    resolved_dir = resolve_checkpoint_dir(checkpoint_dir)
+    paths = get_checkpoint_paths(resolved_dir, resolve_active=False)
     base_required = ["manifest", "target_encoder", "profile_encoder"]
     missing = [f"{k}: {paths[k]}" for k in base_required if not paths[k].exists()]
     if missing:
@@ -756,11 +863,12 @@ def run_batch_inference(
                 f"tier='tier1b' 추론에 필요한 과거 실적 파일이 존재하지 않습니다: {DEFAULT_HISTORY_PATH}"
             )
 
-    artifacts = load_inference_artifacts(checkpoint_dir=eff_ckpt_dir, track=track)
+    resolved_ckpt_dir = resolve_checkpoint_dir(eff_ckpt_dir)
+    artifacts = load_inference_artifacts(checkpoint_dir=resolved_ckpt_dir, track=track)
 
     if tier == "tier1b" and artifacts.tier1b is None:
         raise FileNotFoundError(
-            f"체크포인트 디렉터리에 'tier1b' 모델이 존재하지 않습니다: {eff_ckpt_dir}"
+            f"체크포인트 디렉터리에 'tier1b' 모델이 존재하지 않습니다: {resolved_ckpt_dir}"
         )
 
     df_stn, df_cal = _load_reference_tables(
@@ -894,9 +1002,14 @@ def run_batch_inference(
 
     saved_path = save_predictions_atomic(df_predictions, eff_output_path)
     archived_path: Path | None = None
+    archive_run_dir: Path | None = None
     if archive_dir is not None:
+        archive_run_dir, _, _ = allocate_run_dir(
+            Path(archive_dir),
+            run_date=reference_today or eff_start,
+        )
         snapshot_target = (
-            Path(archive_dir) / f"predictions_{eff_start.isoformat()}.parquet"
+            archive_run_dir / f"predictions_{eff_start.isoformat()}.parquet"
         )
         archived_path = atomic_write_parquet(df_predictions, snapshot_target)
         logger.info(f"예측 스냅샷 아카이브 저장 완료: {archived_path}")
@@ -920,7 +1033,11 @@ def run_batch_inference(
         "max_gap_days": max_gap_days,
         "output_path": str(saved_path),
         "archive_path": str(archived_path) if archived_path is not None else None,
-        "checkpoint_dir": str(eff_ckpt_dir),
+        "archive_run_dir": (
+            str(archive_run_dir) if archive_run_dir is not None else None
+        ),
+        "checkpoint_dir": str(resolved_ckpt_dir),
+        "checkpoint_root": str(eff_ckpt_dir),
         "generated_at": generated_at_utc.isoformat(),
     }
 

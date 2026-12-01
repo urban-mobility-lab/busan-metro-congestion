@@ -212,14 +212,15 @@ def test_gpu_lock_ownership_non_fatal_unload_and_stale_boundaries(
         assert lock.enter_unload_result["ok"] is False
     assert not lock_path.exists()
 
-    # 4) release() 소유권 보호: 다른 run_id가 새 락을 점유한 경우 타 프로세스 락을 삭제하지 않음
+    # 4) release() 소유권 보호 및 force_release_gpu_lock(expected_owner=...) 타 프로세스 보호
     ok_post = lambda *a, **kw: MagicMock(raise_for_status=lambda: None)  # noqa: E731
-    lock_a = GpuTrainingLock(lock_path=lock_path, http_post=ok_post)
+    lock_a = GpuTrainingLock(lock_path=lock_path, owner="job-a", http_post=ok_post)
     lock_a.acquire()
     # 외부에서 강제 해제 후 다른 프로세스(lock_b)가 새로 점유했다고 가정
     lock_path.write_text(
         json.dumps(
             {
+                "owner": "job-b",
                 "run_id": "other-process-run-id",
                 "expires_at": (now + timedelta(hours=2)).isoformat(),
             }
@@ -229,6 +230,25 @@ def test_gpu_lock_ownership_non_fatal_unload_and_stale_boundaries(
     assert lock_a.release() is False
     assert lock_path.exists()
     assert read_gpu_lock_metadata(lock_path)["run_id"] == "other-process-run-id"
+
+    # expected_owner 불일치 시 타 프로세스 락을 삭제하지 않음 / 일치 시 정상 해제
+    assert force_release_gpu_lock(lock_path, expected_owner="job-a") is False
+    assert lock_path.exists()
+    assert force_release_gpu_lock(lock_path, expected_owner="job-b") is True
+    assert not lock_path.exists()
+
+    # 5) 0바이트 손상 락 파일도 mtime + TTL 경과 시 스테일로 자동 판정
+    corrupt_lock = tmp_path / ".corrupt.gpu.lock"
+    corrupt_lock.write_text("", encoding="utf-8")
+    assert (
+        is_gpu_lock_stale(
+            {},
+            now_utc=datetime.now(timezone.utc) + timedelta(hours=3),
+            lock_path=corrupt_lock,
+            fallback_ttl_seconds=3600,
+        )
+        is True
+    )
 
 
 def test_ops_reporter_local_and_github_publish_modes(
@@ -450,8 +470,30 @@ def test_agent_gray_zone_decision_and_retry_budget_and_cooldown(tmp_path: Path) 
     assert retry_out.tool_traces[1]["status_code"] == 409
 
     # 3) 쿨다운 억제(escalation_allowed=False) -> 로컬 리포트는 저장, escalated=False
+    # + publish_ops_report도 쿨다운 중 GitHub 이슈를 우회 발행하지 않아야 함
+    gh_posted: list[dict[str, Any]] = []
+    cd_reporter = OpsReporter(
+        reports_dir=tmp_path / "cd_reports",
+        github_token="ghp_cd_test_token_1234",
+        github_repository="owner/repo",
+        publish_to_github=True,
+        http_post=lambda url, json, headers, timeout: (
+            gh_posted.append({"url": url, "json": json})
+            or MagicMock(
+                raise_for_status=lambda: None,
+                json=lambda: {"number": 1, "html_url": "https://example.com/1"},
+            )
+        ),
+    )
     cd_backend = ScriptedAgentBackend(
         [
+            _tool_msg(
+                "publish_ops_report",
+                {
+                    "title": "[MLOps] 쿨다운 중 우회 리포트 시도",
+                    "markdown_body": "우회 시도",
+                },
+            ),
             _tool_msg(
                 "escalate_human_issue",
                 {
@@ -463,7 +505,7 @@ def test_agent_gray_zone_decision_and_retry_budget_and_cooldown(tmp_path: Path) 
             {"role": "assistant", "content": "쿨다운 기간으로 이슈 발행 억제"},
         ]
     )
-    cd_out = OpsAgentSupervisor(backend=cd_backend, reporter=reporter).run(
+    cd_out = OpsAgentSupervisor(backend=cd_backend, reporter=cd_reporter).run(
         AgentContext(
             event_type="degraded",
             ops_state="degraded",
@@ -472,7 +514,25 @@ def test_agent_gray_zone_decision_and_retry_budget_and_cooldown(tmp_path: Path) 
     )
     assert cd_out.escalated is False
     assert cd_out.escalation_suppressed is True
-    assert len(cd_out.reports) == 1
+    assert len(cd_out.reports) == 2
+    assert gh_posted == []
+
+    # 4) 재시도 요청 시(retry_requested=True)에는 아직 치명 장애가 확정되지 않았으므로 장애 로그·알림 미발송
+    assert retry_out.incident_log_path is None
+
+    # 5) backend=None(결정론적 폴백)에서도 blocked + retry_eligible=True면 1회 재시도 허용(오경보 없음)
+    det_retry_out = OpsAgentSupervisor(backend=None, reporter=cd_reporter).run(
+        AgentContext(
+            event_type="blocked",
+            ops_state="blocked",
+            stage="sync",
+            retry_eligible=True,
+            escalation_allowed=True,
+        )
+    )
+    assert det_retry_out.retry_requested is True
+    assert det_retry_out.incident_log_path is None
+    assert gh_posted == []
 
 
 def test_agent_fail_safe_fallback_on_disabled_and_backend_error(tmp_path: Path) -> None:
@@ -823,10 +883,13 @@ def test_webhook_notification_channel_dispatch_cooldown_and_isolation(
     monkeypatch.delenv("OPS_NOTIFY_WEBHOOK_TOKEN", raising=False)
 
     def failing_webhook_post(*args: Any, **kwargs: Any) -> MagicMock:
-        raise requests.Timeout("webhook timeout using DIRECT_BEARER_SECRET_77")
+        raise requests.Timeout(
+            "webhook timeout to https://hooks.slack.com/services/T00/B00/SECRET_URL_XYZ "
+            "using DIRECT_BEARER_SECRET_77"
+        )
 
     failing_wh = WebhookNotificationChannel(
-        webhook_url="https://notify.internal.example/fail",
+        webhook_url="https://hooks.slack.com/services/T00/B00/SECRET_URL_XYZ",
         bearer_token="DIRECT_BEARER_SECRET_77",
         http_post=failing_webhook_post,
     )
@@ -842,6 +905,7 @@ def test_webhook_notification_channel_dispatch_cooldown_and_isolation(
     assert fail_res["skipped"] is False
     assert "webhook timeout" in str(fail_res["error"])
     assert "DIRECT_BEARER_SECRET_77" not in str(fail_res["error"])
+    assert "SECRET_URL_XYZ" not in str(fail_res["error"])
 
     # 5) OpsReporter(dry_run=True)에서는 로컬 로그는 남기되 외부 Webhook 발송은 억제
     dry_sent: list[dict[str, Any]] = []

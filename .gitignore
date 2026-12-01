@@ -75,6 +75,7 @@ artifacts/**/*.joblib
 artifacts/**/*.onnx
 !artifacts/**/.gitkeep
 !artifacts/**/metrics.json
+artifacts/**/runs/**
 weights/
 
 # Logs & OS artifacts
@@ -82,3 +83,7 @@ weights/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Claude Code local workspace (worktrees, personal settings)
+.claude/worktrees/
+.claude/settings.local.json

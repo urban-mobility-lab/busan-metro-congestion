@@ -596,7 +596,7 @@ def test_tier0_tier1b_success_and_auto_fallbacks(
     # 4) Tier 0 전용 체크포인트(tier1b.available=False): tier='auto'는 Tier 0 폴백, tier='tier1b'는 FileNotFoundError
     t0_only_ckpt = tmp_path / "ckpt_tier0_only"
     shutil.copytree(trained_2tier_env["ckpt_dir"], t0_only_ckpt)
-    m_path = t0_only_ckpt / "model_manifest.json"
+    m_path = get_checkpoint_paths(t0_only_ckpt)["manifest"]
     m_data = json.loads(m_path.read_text(encoding="utf-8"))
     m_data["tiers"]["tier1b"]["available"] = False
     m_path.write_text(json.dumps(m_data), encoding="utf-8")
@@ -745,7 +745,7 @@ def test_load_inference_artifacts_fast_track_and_contract_validation(
     def _clone_and_mutate_manifest(name: str, mutator: Any) -> Path:
         d = tmp_path / name
         shutil.copytree(trained_2tier_env["ckpt_dir"], d)
-        mp = d / "model_manifest.json"
+        mp = get_checkpoint_paths(d)["manifest"]
         data = json.loads(mp.read_text(encoding="utf-8"))
         mutator(data)
         mp.write_text(json.dumps(data), encoding="utf-8")

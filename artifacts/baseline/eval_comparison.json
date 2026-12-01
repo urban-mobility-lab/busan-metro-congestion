@@ -1,0 +1,181 @@
+{
+  "model_version": "0.2.0-gapsafe77-20261201T075143Z",
+  "evaluated_at": "2026-12-01T07:51:43+00:00",
+  "primary_tier": "tier1b",
+  "gap_days": 77,
+  "promotion_gate": {
+    "decision": "auto_promote",
+    "hard_guardrail_passed": true,
+    "reasons": [
+      "RMSE(208.90 -> 122.51)와 Peak MAE(150.91 -> 62.82)가 모두 개선 또는 유지되었습니다."
+    ],
+    "deltas": {
+      "rmse": -86.3901,
+      "mae": -53.2003,
+      "peak_mae": -88.0909,
+      "wape": -7.9463,
+      "r2": 0.0375,
+      "pearson_r": 0.0151
+    }
+  },
+  "champion_metrics": {
+    "mae": 104.3098,
+    "rmse": 208.8984,
+    "r2": 0.9429,
+    "pearson_r": 0.9757,
+    "wape": 15.5804,
+    "peak_mae": 150.9072
+  },
+  "challenger_diagnostics": {
+    "tier0": {
+      "metrics": {
+        "mae": 60.8311,
+        "rmse": 141.3353,
+        "r2": 0.9739,
+        "pearson_r": 0.9898,
+        "wape": 9.0861,
+        "peak_mae": 73.4029
+      },
+      "holiday_breakdown": {
+        "normal_rmse": 134.9108,
+        "normal_mae": 58.7102,
+        "holiday_rmse": 207.4791,
+        "holiday_mae": 88.403
+      },
+      "top_error_dates": [
+        {
+          "date": "2026-06-13",
+          "rmse": 485.67,
+          "mae": 160.87,
+          "is_holiday": false
+        },
+        {
+          "date": "2026-06-12",
+          "rmse": 430.58,
+          "mae": 115.36,
+          "is_holiday": false
+        },
+        {
+          "date": "2026-05-01",
+          "rmse": 362.79,
+          "mae": 189.93,
+          "is_holiday": true
+        },
+        {
+          "date": "2026-07-25",
+          "rmse": 340.67,
+          "mae": 99.42,
+          "is_holiday": false
+        },
+        {
+          "date": "2026-10-03",
+          "rmse": 327.59,
+          "mae": 163.25,
+          "is_holiday": true
+        }
+      ],
+      "top_error_stations": [
+        {
+          "station_id": 119,
+          "rmse": 484.22,
+          "mae": 321.62
+        },
+        {
+          "station_id": 113,
+          "rmse": 451.25,
+          "mae": 261.25
+        },
+        {
+          "station_id": 206,
+          "rmse": 423.44,
+          "mae": 229.94
+        },
+        {
+          "station_id": 307,
+          "rmse": 410.85,
+          "mae": 111.07
+        },
+        {
+          "station_id": 308,
+          "rmse": 359.15,
+          "mae": 137.99
+        }
+      ]
+    },
+    "tier1b": {
+      "metrics": {
+        "mae": 51.1095,
+        "rmse": 122.5083,
+        "r2": 0.9804,
+        "pearson_r": 0.9908,
+        "wape": 7.6341,
+        "peak_mae": 62.8163
+      },
+      "holiday_breakdown": {
+        "normal_rmse": 116.1232,
+        "normal_mae": 48.8178,
+        "holiday_rmse": 186.5912,
+        "holiday_mae": 80.9009
+      },
+      "top_error_dates": [
+        {
+          "date": "2026-06-13",
+          "rmse": 483.57,
+          "mae": 161.6,
+          "is_holiday": false
+        },
+        {
+          "date": "2026-06-12",
+          "rmse": 422.41,
+          "mae": 106.34,
+          "is_holiday": false
+        },
+        {
+          "date": "2026-07-25",
+          "rmse": 298.5,
+          "mae": 77.71,
+          "is_holiday": false
+        },
+        {
+          "date": "2026-08-15",
+          "rmse": 284.32,
+          "mae": 100.03,
+          "is_holiday": true
+        },
+        {
+          "date": "2026-08-07",
+          "rmse": 283.38,
+          "mae": 66.14,
+          "is_holiday": false
+        }
+      ],
+      "top_error_stations": [
+        {
+          "station_id": 307,
+          "rmse": 405.44,
+          "mae": 100.7
+        },
+        {
+          "station_id": 113,
+          "rmse": 376.16,
+          "mae": 191.72
+        },
+        {
+          "station_id": 206,
+          "rmse": 362.19,
+          "mae": 186.99
+        },
+        {
+          "station_id": 308,
+          "rmse": 360.86,
+          "mae": 140.91
+        },
+        {
+          "station_id": 119,
+          "rmse": 345.72,
+          "mae": 217.25
+        }
+      ]
+    }
+  }
+}

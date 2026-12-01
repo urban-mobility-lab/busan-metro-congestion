@@ -237,6 +237,7 @@ def inspect_operational_data_health(
     # 주간 운행 시간대(06~22시) 기준 역별 0값 폭증 탐지
     daytime = recent_df.filter((pl.col("hour") >= 6) & (pl.col("hour") <= 22))
     anomalous_zero_stations: list[dict[str, Any]] = []
+    anomalous_zero_station_count = 0
     if len(daytime) > 0:
         zero_by_stn = (
             daytime.group_by("station_id")
@@ -247,6 +248,7 @@ def inspect_operational_data_health(
             .filter(pl.col("zero_ratio") > zero_ratio_warn)
             .sort("zero_ratio", descending=True)
         )
+        anomalous_zero_station_count = int(len(zero_by_stn))
         for row in zero_by_stn.head(10).iter_rows(named=True):
             anomalous_zero_stations.append(
                 {
@@ -255,7 +257,7 @@ def inspect_operational_data_health(
                     "rows": int(row["rows"]),
                 }
             )
-        if anomalous_zero_stations:
+        if anomalous_zero_station_count > 0:
             _raise_status("warning")
             anomalies.append(
                 {
@@ -263,8 +265,9 @@ def inspect_operational_data_health(
                     "severity": "warning",
                     "message": (
                         f"최근 {recent_window_days}일 주간(06~22시) 0값 비율이 임계치({zero_ratio_warn:.1%})를 "
-                        f"초과한 역이 {len(anomalous_zero_stations)}개 감지되었습니다."
+                        f"초과한 역이 {anomalous_zero_station_count}개 감지되었습니다."
                     ),
+                    "station_count": anomalous_zero_station_count,
                     "stations": anomalous_zero_stations,
                 }
             )
@@ -279,24 +282,37 @@ def inspect_operational_data_health(
     calendar_max_date: str | None = None
     if cal_path.exists():
         cal_df = pl.read_parquet(cal_path)
-        if "date" in cal_df.columns and len(cal_df) > 0:
-            cal_max_raw = cal_df["date"].max()
-            if isinstance(cal_max_raw, date):
-                calendar_max_date = cal_max_raw.isoformat()
-                req_end = today + timedelta(days=max(horizon_days - 1, 0))
-                if cal_max_raw < req_end:
-                    calendar_horizon_ok = False
-                    _raise_status("critical")
-                    anomalies.append(
-                        {
-                            "code": "CALENDAR_COVERAGE_SHORT",
-                            "severity": "critical",
-                            "message": (
-                                f"달력 마스터 말일({calendar_max_date})이 향후 {horizon_days}일 "
-                                f"예측 종료일({req_end.isoformat()})을 커버하지 못합니다."
-                            ),
-                        }
-                    )
+        cal_max_raw = (
+            cal_df["date"].max()
+            if "date" in cal_df.columns and len(cal_df) > 0
+            else None
+        )
+        if isinstance(cal_max_raw, date):
+            calendar_max_date = cal_max_raw.isoformat()
+            req_end = today + timedelta(days=max(horizon_days - 1, 0))
+            if cal_max_raw < req_end:
+                calendar_horizon_ok = False
+                _raise_status("critical")
+                anomalies.append(
+                    {
+                        "code": "CALENDAR_COVERAGE_SHORT",
+                        "severity": "critical",
+                        "message": (
+                            f"달력 마스터 말일({calendar_max_date})이 향후 {horizon_days}일 "
+                            f"예측 종료일({req_end.isoformat()})을 커버하지 못합니다."
+                        ),
+                    }
+                )
+        else:
+            calendar_horizon_ok = False
+            _raise_status("critical")
+            anomalies.append(
+                {
+                    "code": "CALENDAR_MASTER_INVALID",
+                    "severity": "critical",
+                    "message": f"달력 마스터 파일이 비어 있거나 유효한 'date' 컬럼이 없습니다: {cal_path}",
+                }
+            )
     else:
         calendar_horizon_ok = False
         _raise_status("critical")
@@ -325,7 +341,7 @@ def inspect_operational_data_health(
             "missing_station_count": len(missing_station_ids),
             "incomplete_station_days": incomplete_stn_days,
             "missing_hour_ratio": round(missing_hour_ratio, 6),
-            "anomalous_zero_station_count": len(anomalous_zero_stations),
+            "anomalous_zero_station_count": anomalous_zero_station_count,
             "calendar_max_date": calendar_max_date,
             "calendar_horizon_ok": calendar_horizon_ok,
         },
@@ -339,6 +355,7 @@ def evaluate_prediction_drift(
     baseline_rmse: float | None = None,
     drift_rmse_ratio_warn: float = DEFAULT_DRIFT_RMSE_RATIO_WARN,
     min_overlap_rows: int = 24,
+    max_archive_files: int | None = 90,
 ) -> dict[str, Any]:
     """과거 배치 예측 스냅샷과 신규 도착 실측을 대조해 실현 예측 오차 및 드리프트를 판정한다."""
     if archive_dir is None:
@@ -364,7 +381,10 @@ def evaluate_prediction_drift(
             "diagnostics": None,
         }
 
-    parquet_files = sorted(arch_path.glob("predictions_*.parquet"))
+    # 플랫 경로(predictions_*.parquet)와 날짜·시행 폴더(YYYY-MM-DD/run_NNN/predictions_*.parquet) 모두 지원
+    parquet_files = sorted(arch_path.rglob("predictions_*.parquet"))
+    if max_archive_files is not None and max_archive_files > 0:
+        parquet_files = parquet_files[-int(max_archive_files) :]
     if not parquet_files:
         return {
             "status": "insufficient_overlap",

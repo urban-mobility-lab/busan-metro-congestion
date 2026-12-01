@@ -48,6 +48,7 @@ def redact_secrets(text: str) -> str:
         "PUBLIC_DATA_PORTAL_KEY",
         "GITHUB_TOKEN",
         "OPS_NOTIFY_WEBHOOK_TOKEN",
+        "OPS_NOTIFY_WEBHOOK_URL",
     ):
         secret_val = os.getenv(env_key, "").strip()
         if secret_val and len(secret_val) >= 6:
@@ -113,6 +114,8 @@ class WebhookNotificationChannel:
             out = redact_secrets(val)
             if self._bearer_token and len(self._bearer_token) >= 6:
                 out = out.replace(self._bearer_token, "[REDACTED]")
+            if self.webhook_url and len(self.webhook_url) >= 8:
+                out = out.replace(self.webhook_url, "[REDACTED]")
             return out
 
         payload: dict[str, Any] = {
@@ -151,9 +154,7 @@ class WebhookNotificationChannel:
                 "error": None,
             }
         except Exception as exc:
-            err_msg = redact_secrets(str(exc))
-            if self._bearer_token and len(self._bearer_token) >= 6:
-                err_msg = err_msg.replace(self._bearer_token, "[REDACTED]")
+            err_msg = _scrub(str(exc))
             logger.warning("Webhook 알림 전송 실패(비치명적): %s", err_msg)
             return {
                 "channel": self.channel_name,

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -32,8 +33,11 @@ from busan_metro_congestion.config import (
 from busan_metro_congestion.modeling.predict import (
     DEFAULT_CHECKPOINT_DIR,
     DEFAULT_PREDICTIONS_PATH,
+    KST,
+    allocate_run_dir,
     atomic_write_json,
     get_checkpoint_paths,
+    write_active_checkpoint_pointer,
 )
 from busan_metro_congestion.ops.agent import AgentContext, OpsAgentSupervisor
 from busan_metro_congestion.ops.gpu_lock import (
@@ -133,18 +137,66 @@ def _read_baseline_rmse(metrics_path: Path) -> float | None:
     return None
 
 
+def _release_gpu_memory(train_result: dict[str, Any] | None = None) -> None:
+    """학습 직후 PyTorch 모델 참조와 CUDA 캐시를 해제해 후속 Ollama 로드 시 VRAM OOM을 방지한다."""
+    if isinstance(train_result, dict):
+        train_result.pop("models", None)
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _resolve_staging_run_dir(staging_dir: Path) -> tuple[Path, Path | None]:
+    """스테이징 디렉터리(직접 시행 폴더 또는 `latest_staging.json` 포인터 루트)를 해석한다."""
+    direct_manifest = staging_dir / "staging_manifest.json"
+    if direct_manifest.exists():
+        return staging_dir, None
+
+    pointer_path = staging_dir / "latest_staging.json"
+    if pointer_path.exists():
+        try:
+            ptr = json.loads(pointer_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"스테이징 포인터({pointer_path})가 손상되었습니다: {exc}"
+            ) from exc
+        active_rel = str((ptr or {}).get("active_dir") or "").strip()
+        if not active_rel:
+            raise ValueError(
+                f"스테이징 포인터({pointer_path})에 'active_dir'가 비어 있습니다."
+            )
+        target = staging_dir / active_rel
+        try:
+            target.resolve().relative_to(staging_dir.resolve())
+        except ValueError as exc:
+            raise ValueError(
+                f"스테이징 경로가 루트 외부를 가리킵니다: '{active_rel}'"
+            ) from exc
+        return target, pointer_path
+
+    return staging_dir, None
+
+
 def promote_staged_checkpoints(
     *,
     staging_dir: Path | str,
     checkpoint_dir: Path | str,
     metrics_path: Path | str,
+    run_date: date | None = None,
 ) -> dict[str, Any]:
     """
     `gray_zone` 스테이징 체크포인트의 하드 가드레일 통과 토큰과 SHA-256 무결성을
-    검증한 뒤 운영 `checkpoint_dir`로 `os.replace()` 원자적 교체(`model_manifest.json` 최후 커밋)한다.
+    검증한 뒤 운영 `checkpoint_dir/YYYY-MM-DD/run_NNN/`에 원자적으로 커밋하고
+    `active_checkpoint.json` 포인터를 `os.replace()`로 교체한다.
     """
-    stg_dir = Path(staging_dir)
-    ckpt_dir = Path(checkpoint_dir)
+    stg_input = Path(staging_dir)
+    stg_dir, stg_pointer_path = _resolve_staging_run_dir(stg_input)
+    ckpt_root = Path(checkpoint_dir)
     metrics_file = Path(metrics_path)
     stg_manifest_path = stg_dir / "staging_manifest.json"
     if not stg_manifest_path.exists():
@@ -166,14 +218,13 @@ def promote_staged_checkpoints(
     if not isinstance(files_meta, dict) or "manifest" not in files_meta:
         raise ValueError("staging_manifest.json의 'files' 목록이 유효하지 않습니다.")
 
-    target_paths = get_checkpoint_paths(ckpt_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    valid_keys = set(get_checkpoint_paths(ckpt_root, resolve_active=False).keys())
 
-    # 1단계: 모든 스테이징 파일 존재 및 SHA-256 검증
-    verified_sources: list[tuple[str, Path, Path]] = []
-    manifest_entry: tuple[str, Path, Path] | None = None
+    # 1단계: 모든 스테이징 파일 존재 및 SHA-256 검증 (대상 폴더 할당 전에 선검증)
+    verified_entries: list[tuple[str, Path]] = []
+    manifest_entry: tuple[str, Path] | None = None
     for key, meta in files_meta.items():
-        if key not in target_paths:
+        if key not in valid_keys:
             raise ValueError(f"알 수 없는 체크포인트 키입니다: {key}")
         filename = str(meta.get("filename") or "")
         expected_sha = str(meta.get("sha256") or "")
@@ -186,23 +237,30 @@ def promote_staged_checkpoints(
                 f"스테이징 파일 무결성(SHA-256) 불일치: {src.name} "
                 f"(기대={expected_sha}, 실제={actual_sha})"
             )
-        entry = (key, src, target_paths[key])
+        entry = (key, src)
         if key == "manifest":
             manifest_entry = entry
         else:
-            verified_sources.append(entry)
+            verified_entries.append(entry)
 
     if manifest_entry is None:
         raise ValueError("스테이징 파일 목록에 'manifest'가 누락되었습니다.")
-    # model_manifest.json을 반드시 마지막에 교체
-    ordered_entries = [*verified_sources, manifest_entry]
 
-    # 2단계: 대상 디렉터리에 임시 파일 복사 후 일괄 os.replace()
+    # 2단계: 신규 날짜·시행 폴더 할당 후 임시 파일 경유 일괄 os.replace() (model_manifest.json 최후 커밋)
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+    target_run_dir, promo_date_str, promo_run_idx = allocate_run_dir(
+        ckpt_root, run_date=run_date
+    )
+    target_paths = get_checkpoint_paths(target_run_dir, resolve_active=False)
+    ordered_entries = [
+        (k, src, target_paths[k]) for k, src in [*verified_entries, manifest_entry]
+    ]
+
     staged_copies: list[tuple[str, Path, Path]] = []
     try:
         for key, src, dst in ordered_entries:
             fd, tmp_name = tempfile.mkstemp(
-                dir=ckpt_dir,
+                dir=target_run_dir,
                 prefix=f".{dst.stem}_",
                 suffix=f".tmp{dst.suffix}",
             )
@@ -213,25 +271,45 @@ def promote_staged_checkpoints(
 
         for _, tmp_path, dst in staged_copies:
             os.replace(tmp_path, dst)
+
+        active_pointer_path = write_active_checkpoint_pointer(
+            ckpt_root,
+            target_run_dir,
+            model_version=str(stg_manifest.get("model_version") or ""),
+            primary_tier=stg_manifest.get("primary_tier"),
+            run_date=promo_date_str,
+            run_index=promo_run_idx,
+        )
     except Exception:
         for _, tmp_path, _ in staged_copies:
             tmp_path.unlink(missing_ok=True)
+        shutil.rmtree(target_run_dir, ignore_errors=True)
         raise
 
     if isinstance(stg_manifest.get("metrics"), dict):
         atomic_write_json(stg_manifest["metrics"], metrics_file)
 
-    # 승격 완료된 스테이징 매니페스트 제거 (재승격 방지)
+    # 승격 완료된 스테이징 매니페스트 및 포인터 제거 (재승격 방지)
     stg_manifest_path.unlink(missing_ok=True)
+    if stg_pointer_path is not None:
+        stg_pointer_path.unlink(missing_ok=True)
+    elif (stg_dir.parent.parent / "latest_staging.json").exists():
+        (stg_dir.parent.parent / "latest_staging.json").unlink(missing_ok=True)
+
     logger.info(
-        "gray_zone 스테이징 체크포인트 원자적 승격 완료: version=%s -> %s",
+        "gray_zone 스테이징 체크포인트 원자적 승격 완료: version=%s -> %s (active=%s)",
         stg_manifest.get("model_version"),
-        ckpt_dir,
+        target_run_dir,
+        active_pointer_path,
     )
     return {
         "promoted": True,
         "model_version": stg_manifest.get("model_version"),
-        "checkpoint_dir": str(ckpt_dir),
+        "run_date": promo_date_str,
+        "run_index": promo_run_idx,
+        "checkpoint_dir": str(target_run_dir),
+        "checkpoint_root": str(ckpt_root),
+        "active_checkpoint_path": str(active_pointer_path),
         "promoted_files": {k: str(dst) for k, _, dst in staged_copies},
     }
 
@@ -250,18 +328,33 @@ class OpsStateStore:
                 "last_escalation_at": None,
                 "last_escalation_state": None,
                 "last_escalation_reason": None,
+                "last_escalations": {},
                 "last_retry_date": None,
                 "last_promoted_version": None,
                 "last_run_at": None,
             }
         try:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
-            return loaded if isinstance(loaded, dict) else {}
+            if not isinstance(loaded, dict):
+                return {"last_state": OPS_STATE_NORMAL, "last_escalations": {}}
+            if not isinstance(loaded.get("last_escalations"), dict):
+                loaded["last_escalations"] = {}
+            return loaded
         except (OSError, ValueError):
-            return {"last_state": OPS_STATE_NORMAL}
+            return {"last_state": OPS_STATE_NORMAL, "last_escalations": {}}
 
     def save(self, state: dict[str, Any]) -> Path:
         return atomic_write_json(state, self.path)
+
+    @staticmethod
+    def _escalation_key(
+        *,
+        current_state: str,
+        reason: str,
+        workflow: str | None = None,
+    ) -> str:
+        prefix = f"{workflow}:" if workflow else ""
+        return f"{prefix}{current_state}:{reason}"
 
     @staticmethod
     def can_escalate(
@@ -271,13 +364,43 @@ class OpsStateStore:
         reason: str,
         now_utc: datetime,
         cooldown_days: int = DEFAULT_ESCALATION_COOLDOWN_DAYS,
+        workflow: str | None = None,
     ) -> bool:
-        """동일 상태 반복 시 중복 이슈 폭주를 방지하는 쿨다운 판별기."""
+        """워크플로우·상태·사유별 쿨다운을 독립 추적해 중복 이슈 폭주와 교차 상태 쿨다운 리셋을 방지한다."""
+        cooldown = (
+            timedelta(hours=12)
+            if current_state == OPS_STATE_BLOCKED
+            else timedelta(days=max(int(cooldown_days), 1))
+        )
+
+        # 1) 워크플로우·상태·사유별 개별 이력 우선 검사
+        esc_map = state.get("last_escalations")
+        if isinstance(esc_map, dict) and esc_map:
+            key = OpsStateStore._escalation_key(
+                current_state=current_state, reason=reason, workflow=workflow
+            )
+            ts_raw = esc_map.get(key)
+            if not ts_raw and workflow is not None:
+                ts_raw = esc_map.get(
+                    OpsStateStore._escalation_key(
+                        current_state=current_state, reason=reason, workflow=None
+                    )
+                )
+            if not ts_raw:
+                return True
+            try:
+                last_esc = datetime.fromisoformat(str(ts_raw))
+                if last_esc.tzinfo is None:
+                    last_esc = last_esc.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return True
+            return (now_utc - last_esc) >= cooldown
+
+        # 2) 레거시 단일 필드 스키마 호환 폴백
         prev_state = state.get("last_escalation_state")
         prev_reason = state.get("last_escalation_reason")
         last_esc_raw = state.get("last_escalation_at")
 
-        # 새로운 상태 진입 또는 최초 에스컬레이션은 즉시 허용
         if not last_esc_raw or prev_state != current_state:
             return True
         if current_state == OPS_STATE_BLOCKED and prev_reason != reason:
@@ -290,9 +413,7 @@ class OpsStateStore:
         except ValueError:
             return True
 
-        if current_state == OPS_STATE_BLOCKED:
-            return (now_utc - last_esc) >= timedelta(hours=12)
-        return (now_utc - last_esc) >= timedelta(days=max(int(cooldown_days), 1))
+        return (now_utc - last_esc) >= cooldown
 
     @staticmethod
     def is_retry_eligible(state: dict[str, Any], *, today: date) -> bool:
@@ -324,6 +445,7 @@ class OpsConfig:
     escalation_cooldown_days: int = DEFAULT_ESCALATION_COOLDOWN_DAYS
     ollama_base_url: str | None = None
     ollama_model: str | None = None
+    gpu_lock_owner: str | None = None
 
 
 class OpsOrchestrator:
@@ -334,6 +456,7 @@ class OpsOrchestrator:
         *,
         config: OpsConfig,
         sync_fn: Callable[..., dict[str, Any]] | None = None,
+        preprocess_fn: Callable[..., Any] | None = None,
         train_fn: Callable[..., dict[str, Any]] | None = None,
         predict_fn: Callable[..., dict[str, Any]] | None = None,
         supervisor: OpsAgentSupervisor | None = None,
@@ -344,18 +467,25 @@ class OpsOrchestrator:
     ) -> None:
         self.cfg = config
         self._sync_fn = sync_fn
+        self._preprocess_fn = preprocess_fn
         self._train_fn = train_fn
         self._predict_fn = predict_fn
         self._supervisor = supervisor
         self._gpu_lock_factory = gpu_lock_factory or self._default_gpu_lock
         self._unload_ollama_fn = unload_ollama_fn or unload_ollama_model
         self._now_provider = now_provider or (lambda: datetime.now(timezone.utc))
-        self._today_provider = today_provider or date.today
+        self._today_provider = today_provider or (lambda: datetime.now(KST).date())
         self._state_store = OpsStateStore(self.cfg.ops_dir / "ops_state.json")
 
     def _default_gpu_lock(self) -> GpuTrainingLock:
+        owner = (
+            self.cfg.gpu_lock_owner
+            or os.getenv("OPS_GPU_LOCK_OWNER", "").strip()
+            or "ops_orchestrator"
+        )
         return GpuTrainingLock(
             lock_path=self.cfg.gpu_lock_path,
+            owner=owner,
             ollama_base_url=self.cfg.ollama_base_url,
             ollama_model=self.cfg.ollama_model,
             now_provider=self._now_provider,
@@ -385,11 +515,14 @@ class OpsOrchestrator:
         state: dict[str, Any],
         ops_state: str,
         run_manifest: dict[str, Any],
+        workflow: str = "sync_and_train",
         escalation_reason: str | None = None,
         agent_result: dict[str, Any] | None = None,
         promoted_version: str | None = None,
         retry_used_today: bool = False,
         persist_state: bool = True,
+        write_manifest: bool = True,
+        ops_run_dir: Path | None = None,
         manifest_filename: str = "ops_run_manifest.json",
     ) -> dict[str, Any]:
         now = self._now_provider()
@@ -397,14 +530,26 @@ class OpsOrchestrator:
             now = now.replace(tzinfo=timezone.utc)
         today = self._today_provider()
 
+        if ops_run_dir is not None:
+            run_manifest["run_dir"] = str(ops_run_dir)
+
         if persist_state:
             state["last_state"] = ops_state
             state["last_run_at"] = now.isoformat()
-            if ops_state == OPS_STATE_DEGRADED:
-                if not state.get("degraded_since"):
-                    state["degraded_since"] = now.isoformat()
-            elif ops_state == OPS_STATE_NORMAL:
-                state["degraded_since"] = None
+            workflows_state = state.setdefault("workflows", {})
+            if isinstance(workflows_state, dict):
+                workflows_state[workflow] = {
+                    "last_state": ops_state,
+                    "last_run_at": now.isoformat(),
+                    "run_dir": str(ops_run_dir) if ops_run_dir is not None else None,
+                }
+            # sync_and_train 장기 공백(degraded_since)이 batch_predict 정상 실행으로 덮어쓰이지 않도록 격리
+            if workflow == "sync_and_train":
+                if ops_state == OPS_STATE_DEGRADED:
+                    if not state.get("degraded_since"):
+                        state["degraded_since"] = now.isoformat()
+                elif ops_state == OPS_STATE_NORMAL:
+                    state["degraded_since"] = None
 
             if retry_used_today:
                 state["last_retry_date"] = today.isoformat()
@@ -414,11 +559,26 @@ class OpsOrchestrator:
                 state["last_escalation_at"] = now.isoformat()
                 state["last_escalation_state"] = ops_state
                 state["last_escalation_reason"] = escalation_reason
+                if escalation_reason:
+                    esc_map = state.setdefault("last_escalations", {})
+                    if isinstance(esc_map, dict):
+                        esc_key = OpsStateStore._escalation_key(
+                            current_state=ops_state,
+                            reason=escalation_reason,
+                            workflow=workflow,
+                        )
+                        esc_map[esc_key] = now.isoformat()
 
             self._state_store.save(state)
-        manifest_path = self.cfg.ops_dir / manifest_filename
-        atomic_write_json(run_manifest, manifest_path)
-        run_manifest["run_manifest_path"] = str(manifest_path)
+
+        if write_manifest:
+            if ops_run_dir is not None:
+                atomic_write_json(run_manifest, ops_run_dir / manifest_filename)
+            manifest_path = self.cfg.ops_dir / manifest_filename
+            atomic_write_json(run_manifest, manifest_path)
+            run_manifest["run_manifest_path"] = str(manifest_path)
+        else:
+            run_manifest["run_manifest_path"] = None
         return run_manifest
 
     def _handle_unexpected_error(
@@ -430,6 +590,7 @@ class OpsOrchestrator:
         state: dict[str, Any],
         now: datetime,
         dry_run: bool,
+        ops_run_dir: Path | None = None,
         sync_manifest: dict[str, Any] | None = None,
         health_drift_report: dict[str, Any] | None = None,
         inference_manifest: dict[str, Any] | None = None,
@@ -442,12 +603,14 @@ class OpsOrchestrator:
         logger.exception(
             "규격 외 예외 발생 (workflow=%s, stage=%s): %s", workflow, stage, exc
         )
+        reason = f"unexpected_{stage}_{err_type}"
         esc_allowed = self._state_store.can_escalate(
             state,
             current_state=OPS_STATE_BLOCKED,
-            reason=f"unexpected_{stage}_{err_type}",
+            reason=reason,
             now_utc=now,
             cooldown_days=self.cfg.escalation_cooldown_days,
+            workflow=workflow,
         )
         agent_result = self._invoke_agent(
             AgentContext(
@@ -485,10 +648,13 @@ class OpsOrchestrator:
             state=state,
             ops_state=OPS_STATE_BLOCKED,
             run_manifest=run_manifest,
-            escalation_reason=f"unexpected_{stage}_{err_type}",
+            workflow=workflow,
+            escalation_reason=reason,
             agent_result=agent_result,
             retry_used_today=retry_used,
             persist_state=not dry_run,
+            write_manifest=not dry_run,
+            ops_run_dir=ops_run_dir,
             manifest_filename=manifest_filename,
         )
 
@@ -498,7 +664,7 @@ class OpsOrchestrator:
         force_train: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Workflow 1: 동기화 → 데이터 건강·드리프트 진단 → 3단계 분기 → 2-Tier 학습 → 승격 게이트/AI 판정."""
+        """Workflow 1: 동기화 → (필요 시) 전처리 → 데이터 건강·드리프트 진단 → 3단계 분기 → 2-Tier 학습 → 승격 게이트/AI 판정."""
         if self._sync_fn is None:
             raise RuntimeError("sync_fn이 주입되지 않았습니다.")
 
@@ -507,10 +673,15 @@ class OpsOrchestrator:
             now = now.replace(tzinfo=timezone.utc)
         today = self._today_provider()
         state = self._state_store.load()
+        ops_run_dir: Path | None = None
+        if not dry_run:
+            ops_run_dir, _, _ = allocate_run_dir(
+                self.cfg.ops_dir / "runs", run_date=today
+            )
         sync_manifest_path = self.cfg.ops_dir / "sync_manifest.json"
         health_report_path = self.cfg.ops_dir / "health_drift_report.json"
 
-        # [Step 1] 운영 데이터 동기화 (+ 일시 오류 시 AI 판정 기반 1회 재시도)
+        # [Step 1] 운영 데이터 동기화 (+ 일시 오류 시 AI/결정론적 판정 기반 1회 재시도)
         sync_manifest: dict[str, Any] | None = None
         sync_error: Exception | None = None
         retry_used = False
@@ -537,6 +708,7 @@ class OpsOrchestrator:
                 reason="sync_failure",
                 now_utc=now,
                 cooldown_days=self.cfg.escalation_cooldown_days,
+                workflow="sync_and_train",
             )
             agent_result = self._invoke_agent(
                 AgentContext(
@@ -552,7 +724,11 @@ class OpsOrchestrator:
             )
             self._maybe_unload_ollama()
 
-            if agent_result and agent_result.get("retry_requested") and retry_eligible:
+            should_retry = (
+                bool(agent_result and agent_result.get("retry_requested"))
+                or (self._supervisor is None and retry_eligible)
+            ) and retry_eligible
+            if should_retry:
                 retry_used = True
                 logger.warning(
                     "일시적 동기화 오류 판별 -> 1회 지연 재시도를 실행합니다."
@@ -599,15 +775,39 @@ class OpsOrchestrator:
                 state=state,
                 ops_state=OPS_STATE_BLOCKED,
                 run_manifest=run_manifest,
+                workflow="sync_and_train",
                 escalation_reason="sync_failure",
                 agent_result=agent_result,
                 retry_used_today=retry_used,
                 persist_state=not dry_run,
+                write_manifest=not dry_run,
+                ops_run_dir=ops_run_dir,
             )
 
         try:
-            if not dry_run and not sync_manifest_path.exists():
-                atomic_write_json(sync_manifest, sync_manifest_path)
+            if not dry_run:
+                if ops_run_dir is not None:
+                    atomic_write_json(sync_manifest, ops_run_dir / "sync_manifest.json")
+                if not sync_manifest_path.exists():
+                    atomic_write_json(sync_manifest, sync_manifest_path)
+
+            subway_changed = bool(sync_manifest.get("subway_changed", False))
+            any_data_changed = bool(
+                sync_manifest.get("any_data_changed", subway_changed)
+            )
+
+            # [Step 1.5] 신규 동기화 데이터 반영을 위해 건강검진·드리프트 진단 전에 피처 전처리 선행
+            if (
+                not dry_run
+                and self._preprocess_fn is not None
+                and (
+                    subway_changed
+                    or any_data_changed
+                    or not self.cfg.features_path.exists()
+                )
+            ):
+                current_stage = "preprocess"
+                self._preprocess_fn()
 
             # [Step 2] 데이터 건강검진 및 실현 오차 드리프트 모니터링
             current_stage = "health_and_drift"
@@ -636,7 +836,12 @@ class OpsOrchestrator:
                     "data_health": health_report,
                     "prediction_drift": drift_report,
                 }
-                atomic_write_json(combined_diag, health_report_path)
+                if not dry_run:
+                    if ops_run_dir is not None:
+                        atomic_write_json(
+                            combined_diag, ops_run_dir / "health_drift_report.json"
+                        )
+                    atomic_write_json(combined_diag, health_report_path)
             else:
                 combined_diag = {
                     "evaluated_at": now.isoformat(),
@@ -650,7 +855,6 @@ class OpsOrchestrator:
             if gap_days is None and health_report is not None:
                 gap_days = (health_report.get("metrics") or {}).get("gap_days")
 
-            subway_changed = bool(sync_manifest.get("subway_changed", False))
             drift_detected = bool((drift_report or {}).get("drift_detected", False))
 
             # 3-A. BLOCKED: 치명적 데이터 무결성/달력 커버리지 오류
@@ -661,6 +865,7 @@ class OpsOrchestrator:
                     reason="data_health_critical",
                     now_utc=now,
                     cooldown_days=self.cfg.escalation_cooldown_days,
+                    workflow="sync_and_train",
                 )
                 agent_result = self._invoke_agent(
                     AgentContext(
@@ -693,10 +898,13 @@ class OpsOrchestrator:
                     state=state,
                     ops_state=OPS_STATE_BLOCKED,
                     run_manifest=run_manifest,
+                    workflow="sync_and_train",
                     escalation_reason="data_health_critical",
                     agent_result=agent_result,
                     retry_used_today=retry_used,
                     persist_state=not dry_run,
+                    write_manifest=not dry_run,
+                    ops_run_dir=ops_run_dir,
                 )
 
             # 3-B. DEGRADED: 장기 공백(gap_days > gap_days_limit) -> 재학습 스킵, Tier 0 폴백 유지
@@ -712,6 +920,7 @@ class OpsOrchestrator:
                     reason="long_data_gap",
                     now_utc=now,
                     cooldown_days=self.cfg.escalation_cooldown_days,
+                    workflow="sync_and_train",
                 )
                 agent_result = self._invoke_agent(
                     AgentContext(
@@ -744,10 +953,13 @@ class OpsOrchestrator:
                     state=state,
                     ops_state=OPS_STATE_DEGRADED,
                     run_manifest=run_manifest,
+                    workflow="sync_and_train",
                     escalation_reason="long_data_gap",
                     agent_result=agent_result,
                     retry_used_today=retry_used,
                     persist_state=not dry_run,
+                    write_manifest=not dry_run,
+                    ops_run_dir=ops_run_dir,
                 )
 
             # 3-C. NORMAL (트리거 미충족): 신규 월 데이터·드리프트·강제 학습 모두 없음 -> 즉시 스킵
@@ -775,16 +987,20 @@ class OpsOrchestrator:
                     state=state,
                     ops_state=OPS_STATE_NORMAL,
                     run_manifest=run_manifest,
+                    workflow="sync_and_train",
                     retry_used_today=retry_used,
                     persist_state=not dry_run,
+                    write_manifest=not dry_run,
+                    ops_run_dir=ops_run_dir,
                 )
 
-            # [Step 4] NORMAL (재학습 진입): GPU 락 획득 + Ollama 언로드 -> 학습 -> 게이트/AI 판정 -> 락 해제
+            # [Step 4] NORMAL (재학습 진입): GPU 락 획득 + Ollama 언로드 -> 학습 -> VRAM 해제 -> 게이트/AI 판정 -> 락 해제
             if self._train_fn is None:
                 raise RuntimeError("train_fn이 주입되지 않았습니다.")
 
             promoted = False
             promoted_version: str | None = None
+            promoted_checkpoint_dir: str | None = None
             train_result: dict[str, Any] | None = None
             eval_comparison: dict[str, Any] | None = None
             final_ops_state = OPS_STATE_NORMAL
@@ -800,6 +1016,10 @@ class OpsOrchestrator:
                         staging_dir=self.cfg.staging_dir,
                     )
                 except Exception as exc:
+                    err_type_name = type(exc).__name__
+                    err_msg_safe = redact_secrets(str(exc))
+                    err_tail = _format_error_tail(exc)
+                    _release_gpu_memory()
                     final_ops_state = OPS_STATE_BLOCKED
                     action = "train_failed_champion_preserved"
                     escalation_reason = "train_failure"
@@ -809,19 +1029,20 @@ class OpsOrchestrator:
                         reason="train_failure",
                         now_utc=now,
                         cooldown_days=self.cfg.escalation_cooldown_days,
+                        workflow="sync_and_train",
                     )
                     agent_result = self._invoke_agent(
                         AgentContext(
                             event_type="blocked",
                             ops_state=OPS_STATE_BLOCKED,
                             stage="train",
-                            error_type=type(exc).__name__,
+                            error_type=err_type_name,
                             hard_guardrail_passed=False,
                             retry_eligible=False,
                             escalation_allowed=esc_allowed,
                             sync_manifest=sync_manifest,
                             health_drift_report=combined_diag,
-                            error_tail=_format_error_tail(exc),
+                            error_tail=err_tail,
                         )
                     )
                     run_manifest = {
@@ -830,9 +1051,9 @@ class OpsOrchestrator:
                         "ops_state": final_ops_state,
                         "action": action,
                         "stage": "train",
-                        "error_type": type(exc).__name__,
+                        "error_type": err_type_name,
                         "promoted": False,
-                        "error": redact_secrets(str(exc)),
+                        "error": err_msg_safe,
                         "incident_log_path": (agent_result or {}).get(
                             "incident_log_path"
                         ),
@@ -845,10 +1066,15 @@ class OpsOrchestrator:
                         state=state,
                         ops_state=final_ops_state,
                         run_manifest=run_manifest,
+                        workflow="sync_and_train",
                         escalation_reason=escalation_reason,
                         agent_result=agent_result,
                         retry_used_today=retry_used,
+                        ops_run_dir=ops_run_dir,
                     )
+
+                # 학습 완료 직후 PyTorch 모델·CUDA 캐시를 해제한 뒤 AI Supervisor(Ollama) 호출
+                _release_gpu_memory(train_result)
 
                 current_stage = "promotion"
                 eval_comp_path = Path(
@@ -867,6 +1093,7 @@ class OpsOrchestrator:
                 if gate_decision == "auto_promote" and train_result.get("promoted"):
                     promoted = True
                     promoted_version = train_result.get("model_version")
+                    promoted_checkpoint_dir = train_result.get("checkpoint_dir")
                     action = "auto_promoted"
                     agent_result = self._invoke_agent(
                         AgentContext(
@@ -904,9 +1131,11 @@ class OpsOrchestrator:
                             staging_dir=stg_dir,
                             checkpoint_dir=self.cfg.checkpoint_dir,
                             metrics_path=self.cfg.metrics_path,
+                            run_date=today,
                         )
                         promoted = bool(promo_info.get("promoted"))
                         promoted_version = promo_info.get("model_version")
+                        promoted_checkpoint_dir = promo_info.get("checkpoint_dir")
                         action = "gray_zone_agent_promoted"
                     else:
                         promoted = False
@@ -921,6 +1150,7 @@ class OpsOrchestrator:
                         reason="promotion_hard_reject",
                         now_utc=now,
                         cooldown_days=self.cfg.escalation_cooldown_days,
+                        workflow="sync_and_train",
                     )
                     agent_result = self._invoke_agent(
                         AgentContext(
@@ -944,6 +1174,8 @@ class OpsOrchestrator:
                 "action": action,
                 "promoted": promoted,
                 "promoted_version": promoted_version,
+                "promoted_checkpoint_dir": promoted_checkpoint_dir,
+                "train_run_dir": (train_result or {}).get("run_dir"),
                 "trigger_reasons": {
                     "subway_changed": subway_changed,
                     "drift_detected": drift_detected,
@@ -964,10 +1196,12 @@ class OpsOrchestrator:
                 state=state,
                 ops_state=final_ops_state,
                 run_manifest=run_manifest,
+                workflow="sync_and_train",
                 escalation_reason=escalation_reason,
                 agent_result=agent_result,
                 promoted_version=promoted_version,
                 retry_used_today=retry_used,
+                ops_run_dir=ops_run_dir,
             )
         except Exception as exc:
             return self._handle_unexpected_error(
@@ -977,6 +1211,7 @@ class OpsOrchestrator:
                 state=state,
                 now=now,
                 dry_run=dry_run,
+                ops_run_dir=ops_run_dir,
                 sync_manifest=sync_manifest,
                 health_drift_report=combined_diag,
                 retry_used=retry_used,
@@ -990,7 +1225,7 @@ class OpsOrchestrator:
         tier: str = "auto",
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Workflow 2: 2-Tier 배치 추론 실행, 아카이브 저장 및 폴백 비율/실패 진단."""
+        """Workflow 2: 2-Tier 배치 추론 실행, 날짜·시행별 아카이브 저장 및 폴백 비율/실패 진단."""
         if self._predict_fn is None:
             raise RuntimeError("predict_fn이 주입되지 않았습니다.")
 
@@ -1011,6 +1246,7 @@ class OpsOrchestrator:
                 "executed_at": now.isoformat(),
             }
 
+        ops_run_dir, _, _ = allocate_run_dir(self.cfg.ops_dir / "runs", run_date=today)
         agent_result: dict[str, Any] | None = None
         try:
             pred_result = self._predict_fn(
@@ -1035,6 +1271,7 @@ class OpsOrchestrator:
                 reason="batch_predict_failure",
                 now_utc=now,
                 cooldown_days=self.cfg.escalation_cooldown_days,
+                workflow="batch_predict",
             )
             agent_result = self._invoke_agent(
                 AgentContext(
@@ -1065,8 +1302,10 @@ class OpsOrchestrator:
                 state=state,
                 ops_state=OPS_STATE_BLOCKED,
                 run_manifest=run_manifest,
+                workflow="batch_predict",
                 escalation_reason="batch_predict_failure",
                 agent_result=agent_result,
+                ops_run_dir=ops_run_dir,
                 manifest_filename="ops_predict_manifest.json",
             )
 
@@ -1098,6 +1337,7 @@ class OpsOrchestrator:
                     reason=escalation_reason,
                     now_utc=now,
                     cooldown_days=self.cfg.escalation_cooldown_days,
+                    workflow="batch_predict",
                 )
                 agent_result = self._invoke_agent(
                     AgentContext(
@@ -1129,8 +1369,10 @@ class OpsOrchestrator:
                 state=state,
                 ops_state=ops_state,
                 run_manifest=run_manifest,
+                workflow="batch_predict",
                 escalation_reason=escalation_reason,
                 agent_result=agent_result,
+                ops_run_dir=ops_run_dir,
                 manifest_filename="ops_predict_manifest.json",
             )
         except Exception as exc:
@@ -1141,6 +1383,7 @@ class OpsOrchestrator:
                 state=state,
                 now=now,
                 dry_run=dry_run,
+                ops_run_dir=ops_run_dir,
                 inference_manifest=manifest_summary,
                 manifest_filename="ops_predict_manifest.json",
             )

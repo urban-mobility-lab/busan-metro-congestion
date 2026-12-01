@@ -78,11 +78,12 @@ busan-metro-congestion/
 │
 ├── artifacts/                     # 모델 산출물 및 평가 결과 저장소
 │   ├── baseline/
-│   │   ├── checkpoints/           # 2-Tier 모델 가중치(Tier 1b/Tier 0), 인코더(타깃·프로파일) 및 매니페스트 (.gitignore 격리)
-│   │   ├── checkpoints_staging/   # gray_zone 후보 스테이징 체크포인트 및 무결성 매니페스트 (.gitignore 격리)
-│   │   ├── metrics.json           # 운영 2-Tier 모델 평가 지표 파일
-│   │   └── eval_comparison.json   # Champion vs Challenger 진단 및 승격 게이트 결과 파일
-│   ├── ops/                       # 운영 상태(ops_state.json), 실행 매니페스트 및 AI 리포트 (.gitignore 격리)
+│   │   ├── checkpoints/           # 날짜·시행별 2-Tier 가중치(YYYY-MM-DD/run_NNN/) 및 active_checkpoint.json 포인터 (.gitignore 격리)
+│   │   ├── checkpoints_staging/   # 날짜·시행별 gray_zone 후보 스테이징(YYYY-MM-DD/run_NNN/) 및 latest_staging.json (.gitignore 격리)
+│   │   ├── runs/                  # 날짜·시행별 학습 실행 이력(YYYY-MM-DD/run_NNN/{metrics,eval_comparison,run_summary}.json) (.gitignore 격리)
+│   │   ├── metrics.json           # 활성 Champion 2-Tier 모델 평가 지표 파일
+│   │   └── eval_comparison.json   # 최신 Champion vs Challenger 진단 및 승격 게이트 결과 파일
+│   ├── ops/                       # 운영 상태(ops_state.json), 날짜·시행별 실행 이력(runs/YYYY-MM-DD/run_NNN/) 및 AI 리포트 (.gitignore 격리)
 │   └── ablation/                  # 연구 파이프라인 홀드아웃 비교 평가 산출물 (JSON·Markdown)
 │       └── checkpoints/           # 연구 모델 예측 캐시 (.gitignore 격리)
 │

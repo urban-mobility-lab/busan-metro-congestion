@@ -156,25 +156,30 @@ def test_data_health_clean_gap_boundaries_and_isolated_warnings(tmp_path: Path) 
     assert res_inc["status"] == "warning"
     assert [a["code"] for a in res_inc["anomalies"]] == ["INCOMPLETE_STATION_HOURS"]
 
-    # 3-c) 주간 0값 폭증 단독 -> warning
-    df_zero_spike = df_clean.with_columns(
-        pl.when(
-            (pl.col("station_id") == 101)
-            & (pl.col("hour") >= 6)
-            & (pl.col("hour") <= 22)
-        )
+    # 3-c) 주간 0값 폭증 단독 -> warning (10개 초과 시에도 전체 카운트가 잘리지 않고 정확히 집계)
+    many_stns = list(range(101, 113))  # 12개 역사
+    many_stn_master = _write_mini_station_master(
+        tmp_path / "station_master_many.parquet", many_stns
+    )
+    df_many_zero = _build_clean_actuals(
+        date(2026, 10, 1), days=2, station_ids=many_stns
+    ).with_columns(
+        pl.when((pl.col("hour") >= 6) & (pl.col("hour") <= 22))
         .then(pl.lit(0.0, dtype=pl.Float32))
         .otherwise(pl.col(TARGET_COL))
         .alias(TARGET_COL)
     )
     res_zero = inspect_operational_data_health(
-        actuals_df=df_zero_spike,
-        station_master_path=stn_master,
+        actuals_df=df_many_zero,
+        station_master_path=many_stn_master,
         calendar_master_path=cal_master,
         reference_date=date(2026, 10, 20),
     )
     assert res_zero["status"] == "warning"
     assert [a["code"] for a in res_zero["anomalies"]] == ["ZERO_PASSENGER_SPIKE"]
+    assert res_zero["metrics"]["anomalous_zero_station_count"] == 12
+    assert res_zero["anomalies"][0]["station_count"] == 12
+    assert len(res_zero["anomalies"][0]["stations"]) == 10
 
 
 def test_data_health_critical_failures_and_calendar_checks(tmp_path: Path) -> None:
@@ -200,7 +205,7 @@ def test_data_health_critical_failures_and_calendar_checks(tmp_path: Path) -> No
         "CALENDAR_COVERAGE_SHORT"
     ]
 
-    # 2) 달력 마스터 파일 부재 -> critical
+    # 2) 달력 마스터 파일 부재 -> critical / 빈 달력 마스터 -> CALENDAR_MASTER_INVALID critical
     res_cal_missing = inspect_operational_data_health(
         actuals_df=df_clean,
         station_master_path=stn_master,
@@ -210,6 +215,20 @@ def test_data_health_critical_failures_and_calendar_checks(tmp_path: Path) -> No
     assert res_cal_missing["status"] == "critical"
     assert [a["code"] for a in res_cal_missing["anomalies"]] == [
         "CALENDAR_MASTER_MISSING"
+    ]
+
+    empty_cal = tmp_path / "empty_calendar.parquet"
+    pl.DataFrame({"date": pl.Series([], dtype=pl.Date)}).write_parquet(empty_cal)
+    res_cal_empty = inspect_operational_data_health(
+        actuals_df=df_clean,
+        station_master_path=stn_master,
+        calendar_master_path=empty_cal,
+        reference_date=date(2026, 10, 20),
+    )
+    assert res_cal_empty["status"] == "critical"
+    assert res_cal_empty["metrics"]["calendar_horizon_ok"] is False
+    assert [a["code"] for a in res_cal_empty["anomalies"]] == [
+        "CALENDAR_MASTER_INVALID"
     ]
 
     full_cal = _write_mini_calendar_master(
@@ -374,7 +393,9 @@ def test_prediction_drift_detection_dedup_and_edge_cases(tmp_path: Path) -> None
     assert small_overlap["status"] == "insufficient_overlap"
     assert small_overlap["overlap_rows"] == 10
 
-    # 5) 최신 스냅샷의 오차가 기준선 1.20배 초과 -> drift_detected=True
+    # 5) 날짜·시행 폴더(YYYY-MM-DD/run_NNN/predictions_*.parquet) 중첩 아카이브 재귀 탐색 및 드리프트 감지
+    nested_run_dir = archive_dir / "2026-10-01" / "run_001"
+    nested_run_dir.mkdir(parents=True, exist_ok=True)
     drifted_snap = actuals.select(
         pl.col("station_id"),
         pl.col("date").alias("target_date"),
@@ -382,7 +403,7 @@ def test_prediction_drift_detection_dedup_and_edge_cases(tmp_path: Path) -> None
         (pl.col(TARGET_COL) + 50.0).cast(pl.Float32).alias("predicted_passengers"),
         pl.lit(datetime(2026, 10, 1, 0, 0, 0)).alias("generated_at"),
     )
-    drifted_snap.write_parquet(archive_dir / "predictions_2026-10-01.parquet")
+    drifted_snap.write_parquet(nested_run_dir / "predictions_2026-10-01.parquet")
 
     drift_res = evaluate_prediction_drift(
         actuals_df=actuals,
@@ -393,6 +414,16 @@ def test_prediction_drift_detection_dedup_and_edge_cases(tmp_path: Path) -> None
     assert drift_res["status"] == "drift_detected"
     assert drift_res["drift_detected"] is True
     assert drift_res["rmse_ratio"] == 2.5
+
+    # max_archive_files=1 지정 시 가장 최신 정렬 파일 1개만 스캔
+    capped_res = evaluate_prediction_drift(
+        actuals_df=actuals,
+        archive_dir=archive_dir,
+        baseline_rmse=20.0,
+        drift_rmse_ratio_warn=1.20,
+        max_archive_files=1,
+    )
+    assert capped_res["archive_files_scanned"] == 1
 
 
 def test_evaluate_inference_health_boundaries() -> None:
