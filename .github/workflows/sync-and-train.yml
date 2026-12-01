@@ -1,0 +1,97 @@
+name: Operational Sync & Train
+
+on:
+  schedule:
+    # 매일 01:00 KST (UTC 16:00)
+    - cron: "0 16 * * *"
+  workflow_dispatch:
+    inputs:
+      force_train:
+        description: "신규 월 데이터 여부와 무관하게 재학습 강제 실행"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "동기화 탐색만 수행 (학습·교체·이슈 발행 생략)"
+        required: false
+        type: boolean
+        default: false
+      agent_backend:
+        description: "AI Supervisor 백엔드 (ollama | disabled)"
+        required: false
+        type: string
+        default: "ollama"
+
+concurrency:
+  group: busan-metro-ops-pipeline
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  sync-and-train:
+    name: Sync, Drift Check & Conditional 2-Tier GPU Train
+    runs-on: [self-hosted, linux, gpu]
+    outputs:
+      ops_state: ${{ steps.ops.outputs.ops_state }}
+      action: ${{ steps.ops.outputs.action }}
+      promoted: ${{ steps.ops.outputs.promoted }}
+      promoted_version: ${{ steps.ops.outputs.promoted_version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync Python environment (uv)
+        run: uv sync --locked
+
+      - name: Run operational sync, monitor & conditional GPU train
+        id: ops
+        env:
+          PUBLIC_DATA_PORTAL_KEY: ${{ secrets.PUBLIC_DATA_PORTAL_KEY }}
+          AGENT_BACKEND: ${{ inputs.agent_backend || 'ollama' }}
+          OLLAMA_BASE_URL: ${{ vars.OLLAMA_BASE_URL || 'http://127.0.0.1:11434' }}
+          OPS_OLLAMA_MODEL: ${{ vars.OPS_OLLAMA_MODEL || 'gemma4:12b' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          ARGS="--publish-github --json-summary sync-and-train --fail-on-blocked"
+          if [ "${{ inputs.force_train }}" = "true" ]; then
+            ARGS="$ARGS --force-train"
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          uv run python scripts/run_ops_pipeline.py $ARGS
+
+      - name: Ensure GPU lock cleanup on exit
+        if: always()
+        env:
+          OLLAMA_BASE_URL: ${{ vars.OLLAMA_BASE_URL || 'http://127.0.0.1:11434' }}
+          OPS_OLLAMA_MODEL: ${{ vars.OPS_OLLAMA_MODEL || 'gemma4:12b' }}
+        run: uv run python scripts/run_ops_pipeline.py unlock-gpu --unload-ollama
+
+      - name: Upload ops manifests & reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-and-train-manifests-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            artifacts/ops/*.json
+            artifacts/ops/agent_incident.log
+            artifacts/ops/reports/*.md
+            artifacts/baseline/eval_comparison.json
+
+  refresh-predictions:
+    name: Refresh Predictions After Promotion
+    needs: sync-and-train
+    if: needs.sync-and-train.outputs.promoted == 'true'
+    uses: ./.github/workflows/batch-predict.yml
+    with:
+      days: 14
+      agent_backend: ${{ inputs.agent_backend || 'ollama' }}
+      dry_run: ${{ inputs.dry_run || false }}
+    secrets: inherit

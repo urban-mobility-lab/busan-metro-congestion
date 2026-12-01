@@ -1,0 +1,86 @@
+name: Operational Batch Predict
+
+on:
+  schedule:
+    # 매일 05:00 KST (UTC 20:00)
+    - cron: "0 20 * * *"
+  workflow_call:
+    inputs:
+      days:
+        description: "예측 일수"
+        required: false
+        type: number
+        default: 14
+      agent_backend:
+        description: "AI Supervisor 백엔드 (ollama | disabled)"
+        required: false
+        type: string
+        default: "ollama"
+      dry_run:
+        description: "드라이런 여부"
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "예측 일수"
+        required: false
+        type: number
+        default: 14
+      agent_backend:
+        description: "AI Supervisor 백엔드 (ollama | disabled)"
+        required: false
+        type: string
+        default: "ollama"
+      dry_run:
+        description: "드라이런 여부"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_call' && format('busan-metro-ops-nested-{0}', github.run_id) || 'busan-metro-ops-pipeline' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  batch-predict:
+    name: 2-Tier Batch Inference & Health Check
+    runs-on: [self-hosted, linux, gpu]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync Python environment (uv)
+        run: uv sync --locked
+
+      - name: Run 2-Tier operational batch predict
+        env:
+          AGENT_BACKEND: ${{ inputs.agent_backend || 'ollama' }}
+          OLLAMA_BASE_URL: ${{ vars.OLLAMA_BASE_URL || 'http://127.0.0.1:11434' }}
+          OPS_OLLAMA_MODEL: ${{ vars.OPS_OLLAMA_MODEL || 'gemma4:12b' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          ARGS="--publish-github --json-summary batch-predict --days ${{ inputs.days || 14 }} --track accurate --tier auto --fail-on-blocked"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          uv run python scripts/run_ops_pipeline.py $ARGS
+
+      - name: Upload prediction & ops manifests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: batch-predict-manifests-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            artifacts/predictions/inference_manifest.json
+            artifacts/ops/ops_predict_manifest.json
+            artifacts/ops/agent_incident.log
+            artifacts/ops/reports/*.md

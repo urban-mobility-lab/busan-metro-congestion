@@ -1,0 +1,487 @@
+"""MLOps Bounded AI Supervisor, Allowlist 가드레일, GPU 락 및 리포터 단위 테스트.
+
+외부 Ollama/GitHub 네트워크 호출 없이 오프라인 모킹과 Git 추적 샘플만 사용한다.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import shutil
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
+
+from busan_metro_congestion.api.aui import AuiChatService
+from busan_metro_congestion.api.errors import ApiError
+from busan_metro_congestion.api.predictions import KST, PredictionStore
+from busan_metro_congestion.api.stations import StationRepository
+from busan_metro_congestion.config import SAMPLES_DIR
+from busan_metro_congestion.ops.agent import (
+    AgentBackendUnavailableError,
+    AgentContext,
+    OllamaAgentBackend,
+    OpsAgentSupervisor,
+    create_agent_backend,
+)
+from busan_metro_congestion.ops.gpu_lock import (
+    GpuLockError,
+    GpuTrainingLock,
+    force_release_gpu_lock,
+    is_gpu_lock_stale,
+    read_gpu_lock_metadata,
+)
+from busan_metro_congestion.ops.reporter import OpsReporter
+
+SAMPLE_PRED_PATH = SAMPLES_DIR / "predictions" / "predictions_sample.parquet"
+
+
+class ScriptedAgentBackend:
+    """오프라인 테스트용 결정론적 AgentBackend 모킹 구현체."""
+
+    backend_name = "ollama"
+
+    def __init__(
+        self,
+        responses: list[dict[str, Any] | Exception],
+        model_name: str = "gemma4:12b-test",
+    ) -> None:
+        self.model_name = model_name
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def chat(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        self.calls.append(
+            {
+                "messages": json.loads(json.dumps(messages, ensure_ascii=False)),
+                "tool_names": [t["function"]["name"] for t in tools],
+            }
+        )
+        if not self._responses:
+            raise AssertionError("ScriptedAgentBackend 응답이 소진되었습니다.")
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
+def _tool_msg(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"function": {"name": name, "arguments": arguments}}],
+    }
+
+
+def test_gpu_lock_lifecycle_stale_recovery_and_aui_503_integration(
+    tmp_path: Path,
+) -> None:
+    lock_path = tmp_path / ".gpu.lock"
+    unload_calls: list[dict[str, Any]] = []
+
+    def fake_post(url: str, json: dict[str, Any], timeout: float) -> MagicMock:
+        unload_calls.append({"url": url, "json": json})
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        return resp
+
+    pred_copy = tmp_path / "predictions.parquet"
+    shutil.copyfile(SAMPLE_PRED_PATH, pred_copy)
+    aui = AuiChatService(
+        stations=StationRepository(),
+        store=PredictionStore(pred_copy),
+        llm_client=MagicMock(model_name="gemma4:12b"),
+        gpu_lock_path=lock_path,
+        now_provider=lambda: dt.datetime(2026, 11, 30, 19, 0, tzinfo=KST),
+    )
+
+    # 1) 락 획득 -> 메타 JSON 기록 + Ollama keep_alive=0 언로드 + AUI 503 차단 + 중첩 락 거부
+    with GpuTrainingLock(
+        lock_path=lock_path,
+        ollama_base_url="http://127.0.0.1:11434",
+        ollama_model="gemma4:12b",
+        http_post=fake_post,
+    ) as lock:
+        assert lock_path.exists()
+        meta = read_gpu_lock_metadata(lock_path)
+        assert meta is not None and meta["run_id"] == lock.run_id
+        assert len(unload_calls) == 1
+        assert unload_calls[0]["json"]["keep_alive"] == 0
+        assert unload_calls[0]["json"]["messages"] == []
+
+        with pytest.raises(ApiError) as exc_info:
+            aui.ask(message="내일 서면역 혼잡도 알려줘")
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.code == "MODEL_UPDATING"
+
+        with pytest.raises(GpuLockError):
+            GpuTrainingLock(lock_path=lock_path, http_post=fake_post).acquire()
+
+    # 2) 정상 종료 후 락 해제 + 종료 시 언로드 호출
+    assert not lock_path.exists()
+    assert len(unload_calls) == 2
+
+    # 3) 블록 내 예외 발생 시에도 finally로 반드시 락 해제
+    with pytest.raises(RuntimeError, match="gpu_boom"):
+        with GpuTrainingLock(lock_path=lock_path, http_post=fake_post):
+            assert lock_path.exists()
+            raise RuntimeError("gpu_boom")
+    assert not lock_path.exists()
+
+    # 4) 만료된 스테일 락 자동 정리 후 재획득
+    past = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    lock_path.write_text(
+        json.dumps(
+            {
+                "run_id": "dead-proc",
+                "acquired_at": (past - timedelta(hours=3)).isoformat(),
+                "expires_at": (past - timedelta(hours=1)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert is_gpu_lock_stale(read_gpu_lock_metadata(lock_path), now_utc=past) is True
+    with GpuTrainingLock(
+        lock_path=lock_path,
+        http_post=fake_post,
+        now_provider=lambda: past,
+    ):
+        assert lock_path.exists()
+    assert not lock_path.exists()
+
+    # 5) 수동 강제 해제 헬퍼
+    lock_path.write_text("{}", encoding="utf-8")
+    assert force_release_gpu_lock(lock_path) is True
+    assert force_release_gpu_lock(lock_path) is False
+
+
+def test_ops_reporter_local_and_github_publish_modes(tmp_path: Path) -> None:
+    posted: list[dict[str, Any]] = []
+
+    def ok_post(
+        url: str, json: dict[str, Any], headers: dict[str, str], timeout: float
+    ) -> MagicMock:
+        posted.append({"url": url, "json": json, "headers": headers})
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {
+            "number": 99,
+            "html_url": "https://github.com/o/r/issues/99",
+        }
+        return resp
+
+    # dry_run 또는 publish_to_github=False -> 로컬 파일만 저장, HTTP 미호출
+    local_only = OpsReporter(
+        reports_dir=tmp_path / "reports",
+        github_token="ghp_test",
+        github_repository="owner/repo",
+        publish_to_github=True,
+        dry_run=True,
+        http_post=ok_post,
+    )
+    res_dry = local_only.publish_report(
+        title="월간 갱신 리포트", markdown_body="본문 내용", labels=["area:ops"]
+    )
+    assert Path(res_dry["local_report_path"]).exists()
+    assert res_dry["github_published"] is False
+    assert posted == []
+
+    # 실발행 활성화 -> GitHub REST API 호출 + 로컬 파일 병행 저장
+    live_reporter = OpsReporter(
+        reports_dir=tmp_path / "reports",
+        github_token="ghp_test",
+        github_repository="owner/repo",
+        publish_to_github=True,
+        dry_run=False,
+        http_post=ok_post,
+    )
+    res_live = live_reporter.publish_report(
+        title="장애 경보",
+        markdown_body="상세 원인",
+        labels=["area:ops", "severity:critical"],
+    )
+    assert res_live["github_published"] is True
+    assert res_live["issue_number"] == 99
+    assert len(posted) == 1
+    assert posted[0]["url"] == "https://api.github.com/repos/owner/repo/issues"
+
+    # GitHub API 오류 시 예외 전파 없이 로컬 리포트 보존
+    def fail_post(*args: Any, **kwargs: Any) -> MagicMock:
+        raise requests.ConnectionError("github unreachable")
+
+    err_reporter = OpsReporter(
+        reports_dir=tmp_path / "reports",
+        github_token="ghp_test",
+        github_repository="owner/repo",
+        publish_to_github=True,
+        http_post=fail_post,
+    )
+    res_err = err_reporter.publish_report(
+        title="네트워크 오류 테스트", markdown_body="내용"
+    )
+    assert Path(res_err["local_report_path"]).exists()
+    assert res_err["github_published"] is False
+    assert "github unreachable" in str(res_err["github_error"])
+
+
+def test_agent_hard_guardrail_blocks_promote_and_unknown_tools(tmp_path: Path) -> None:
+    reporter = OpsReporter(reports_dir=tmp_path / "reports", publish_to_github=False)
+
+    # hard_guardrail_passed=False 상태에서 LLM이 promote와 미허용 셸 도구를 시도해도 코드에서 물리적 차단
+    backend = ScriptedAgentBackend(
+        [
+            _tool_msg("run_shell", {"cmd": "rm -rf /"}),
+            _tool_msg(
+                "emit_promotion_decision",
+                {"decision": "promote", "rationale": "강제 승격 시도"},
+            ),
+            _tool_msg(
+                "escalate_human_issue",
+                {
+                    "severity": "critical",
+                    "diagnosis": "RMSE가 5% 악화되어 하드 게이트 탈락",
+                    "suggested_actions": ["피처 분포 점검", "현행 Champion 유지"],
+                },
+            ),
+            {"role": "assistant", "content": "하드 게이트 탈락 분석 및 이슈 등록 완료"},
+        ]
+    )
+    supervisor = OpsAgentSupervisor(
+        backend=backend, reporter=reporter, max_tool_rounds=6
+    )
+    outcome = supervisor.run(
+        AgentContext(
+            event_type="hard_reject",
+            ops_state="blocked",
+            hard_guardrail_passed=False,
+            escalation_allowed=True,
+        )
+    )
+    assert outcome.promotion_decision is None
+    assert outcome.escalated is True
+    assert outcome.tool_traces[0]["status_code"] == 403
+    assert outcome.tool_traces[1]["status_code"] == 403
+    assert outcome.tool_traces[2]["status_code"] == 200
+    # Stateless 검증: 첫 호출 메시지는 [system, user] 2건으로만 시작
+    assert [m["role"] for m in backend.calls[0]["messages"]] == ["system", "user"]
+
+
+def test_agent_gray_zone_decision_and_retry_budget_and_cooldown(tmp_path: Path) -> None:
+    reporter = OpsReporter(reports_dir=tmp_path / "reports", publish_to_github=False)
+
+    # 1) gray_zone + hard_guardrail_passed=True -> promote 허용
+    gz_backend = ScriptedAgentBackend(
+        [
+            _tool_msg(
+                "emit_promotion_decision",
+                {
+                    "decision": "promote",
+                    "rationale": "평일 RMSE 개선 및 출퇴근 Peak MAE 안정적",
+                },
+            ),
+            _tool_msg(
+                "publish_ops_report",
+                {
+                    "title": "[MLOps] gray_zone 승격 승인",
+                    "markdown_body": "상세 분석",
+                    "labels": ["area:ops"],
+                },
+            ),
+            {"role": "assistant", "content": "승격 승인 및 리포트 발행 완료"},
+        ]
+    )
+    gz_out = OpsAgentSupervisor(backend=gz_backend, reporter=reporter).run(
+        AgentContext(
+            event_type="gray_zone",
+            ops_state="normal",
+            hard_guardrail_passed=True,
+        )
+    )
+    assert gz_out.promotion_decision == "promote"
+    assert gz_out.used_fallback is False
+    assert len(gz_out.reports) == 1
+
+    # 2) request_retry_sync 1회 예산 제한 (2회째 호출은 409)
+    retry_backend = ScriptedAgentBackend(
+        [
+            _tool_msg("request_retry_sync", {"reason": "odcloud 503"}),
+            _tool_msg("request_retry_sync", {"reason": "중복 재시도"}),
+            {"role": "assistant", "content": "1회 재시도 요청 완료"},
+        ]
+    )
+    retry_out = OpsAgentSupervisor(backend=retry_backend, reporter=reporter).run(
+        AgentContext(
+            event_type="blocked",
+            ops_state="blocked",
+            retry_eligible=True,
+        )
+    )
+    assert retry_out.retry_requested is True
+    assert retry_out.tool_traces[0]["status_code"] == 200
+    assert retry_out.tool_traces[1]["status_code"] == 409
+
+    # 3) 쿨다운 억제(escalation_allowed=False) -> 로컬 리포트는 저장, escalated=False
+    cd_backend = ScriptedAgentBackend(
+        [
+            _tool_msg(
+                "escalate_human_issue",
+                {
+                    "severity": "warning",
+                    "diagnosis": "장기 공백 지속",
+                    "suggested_actions": ["포털 갱신 확인"],
+                },
+            ),
+            {"role": "assistant", "content": "쿨다운 기간으로 이슈 발행 억제"},
+        ]
+    )
+    cd_out = OpsAgentSupervisor(backend=cd_backend, reporter=reporter).run(
+        AgentContext(
+            event_type="degraded",
+            ops_state="degraded",
+            escalation_allowed=False,
+        )
+    )
+    assert cd_out.escalated is False
+    assert cd_out.escalation_suppressed is True
+    assert len(cd_out.reports) == 1
+
+
+def test_agent_fail_safe_fallback_on_disabled_and_backend_error(tmp_path: Path) -> None:
+    reporter = OpsReporter(reports_dir=tmp_path / "reports", publish_to_github=False)
+
+    # 1) backend=None (disabled) -> gray_zone 시 반드시 needs_human_review로 안전 폴백
+    dis_out = OpsAgentSupervisor(backend=None, reporter=reporter).run(
+        AgentContext(
+            event_type="gray_zone",
+            ops_state="normal",
+            hard_guardrail_passed=True,
+        )
+    )
+    assert dis_out.used_fallback is True
+    assert dis_out.promotion_decision == "needs_human_review"
+    assert len(dis_out.reports) == 1
+    assert Path(dis_out.reports[0]["local_report_path"]).exists()
+
+    # 2) Ollama 백엔드 장애 시에도 예외를 전파하지 않고 needs_human_review 안전 폴백
+    err_backend = ScriptedAgentBackend([AgentBackendUnavailableError("timeout")])
+    err_out = OpsAgentSupervisor(backend=err_backend, reporter=reporter).run(
+        AgentContext(
+            event_type="gray_zone",
+            ops_state="normal",
+            hard_guardrail_passed=True,
+        )
+    )
+    assert err_out.used_fallback is True
+    assert err_out.promotion_decision == "needs_human_review"
+    assert "timeout" in str(err_out.error)
+
+
+def test_ollama_agent_backend_retry_and_factory() -> None:
+    assert create_agent_backend("disabled") is None
+    backend = create_agent_backend("ollama", ollama_model="gemma4:12b")
+    assert isinstance(backend, OllamaAgentBackend)
+    assert backend.model_name == "gemma4:12b"
+    assert backend.temperature == 0.0
+
+    with pytest.raises(ValueError, match="지원하지 않는 AGENT_BACKEND"):
+        create_agent_backend("unknown_backend")
+
+    resp_500 = MagicMock(status_code=503)
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.raise_for_status.return_value = None
+    resp_ok.json.return_value = {"message": {"role": "assistant", "content": "완료"}}
+
+    with patch("requests.post", side_effect=[resp_500, resp_ok]) as mock_post:
+        msg = backend.chat(messages=[{"role": "user", "content": "hi"}], tools=[])
+        assert msg["content"] == "완료"
+        assert mock_post.call_count == 2
+        sent_payload = mock_post.call_args.kwargs["json"]
+        assert sent_payload["options"]["temperature"] == 0.0
+        assert sent_payload["stream"] is False
+
+    with patch("requests.post", side_effect=requests.ConnectionError("down")):
+        with pytest.raises(AgentBackendUnavailableError):
+            backend.chat(messages=[{"role": "user", "content": "hi"}], tools=[])
+
+
+def test_secret_redaction_and_unexpected_error_natural_language_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from busan_metro_congestion.ops.reporter import redact_secrets
+
+    monkeypatch.setenv("PUBLIC_DATA_PORTAL_KEY", "SUPER_SECRET_PORTAL_12345")
+    raw = (
+        "Authorization: Bearer tok_abc123 "
+        "url=?serviceKey=SUPER_SECRET_PORTAL_12345 "
+        "token=ghp_1234567890abcdef"
+    )
+    masked = redact_secrets(raw)
+    assert "SUPER_SECRET_PORTAL_12345" not in masked
+    assert "tok_abc123" not in masked
+    assert "ghp_1234567890abcdef" not in masked
+    assert masked.count("[REDACTED]") >= 3
+
+    reporter = OpsReporter(reports_dir=tmp_path / "reports", publish_to_github=False)
+
+    # 1) LLM 정상 응답 시 자연어 진단이 agent_incident.log에 시크릿 마스킹되어 누적 기록됨
+    backend = ScriptedAgentBackend(
+        [
+            _tool_msg(
+                "escalate_human_issue",
+                {
+                    "severity": "critical",
+                    "diagnosis": "Parquet 파일 손상으로 건강검진 단계가 중단되었습니다.",
+                    "suggested_actions": ["원천 Parquet 재생성", "디스크 무결성 확인"],
+                },
+            ),
+            {
+                "role": "assistant",
+                "content": "건강검진 단계에서 손상된 Parquet 파일로 규격 외 ComputeError가 발생해 작업을 격리했습니다.",
+            },
+        ]
+    )
+    out_llm = OpsAgentSupervisor(backend=backend, reporter=reporter).run(
+        AgentContext(
+            event_type="unexpected_error",
+            ops_state="blocked",
+            stage="health_and_drift",
+            error_type="ComputeError",
+            error_tail="ComputeError: corrupted parquet with serviceKey=SUPER_SECRET_PORTAL_12345",
+        )
+    )
+    assert out_llm.incident_log_path is not None
+    log_text = Path(out_llm.incident_log_path).read_text(encoding="utf-8")
+    assert "[UNEXPECTED_ERROR]" in log_text
+    assert "stage=health_and_drift" in log_text
+    assert "손상된 Parquet 파일로 규격 외 ComputeError가 발생" in log_text
+    assert "SUPER_SECRET_PORTAL_12345" not in log_text
+
+    # 2) LLM 장애(Fail-Safe)에서도 한국어 자연어 폴백 로그가 누적 기록됨
+    err_backend = ScriptedAgentBackend([AgentBackendUnavailableError("ollama down")])
+    out_fb = OpsAgentSupervisor(backend=err_backend, reporter=reporter).run(
+        AgentContext(
+            event_type="unexpected_error",
+            ops_state="blocked",
+            stage="gpu_lock",
+            error_type="GpuLockError",
+            error_tail="GpuLockError: lock already held",
+        )
+    )
+    assert out_fb.used_fallback is True
+    assert out_fb.incident_log_path == out_llm.incident_log_path
+    appended_text = Path(out_fb.incident_log_path).read_text(encoding="utf-8")
+    assert "stage=gpu_lock" in appended_text
+    assert "agent=Fallback" in appended_text
+    assert (
+        "현행 Champion 체크포인트와 예측 산출물을 보존한 채 작업을 중단했습니다"
+        in appended_text
+    )

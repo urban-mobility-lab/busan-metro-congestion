@@ -374,12 +374,20 @@ def sync_subway_ridership(
             }
         )
 
+    max_actual_dates = [
+        str(meta.get("max_date"))
+        for meta in years_state.values()
+        if isinstance(meta, dict) and meta.get("max_date")
+    ]
+    max_actual_date = max(max_actual_dates) if max_actual_dates else None
+
     return {
         "discovered_count": len(endpoints),
         "downloaded": downloaded,
         "skipped": skipped,
         "planned": planned,
         "changed": len(downloaded) > 0,
+        "max_actual_date": max_actual_date,
         "dry_run": dry_run,
     }
 
@@ -447,10 +455,14 @@ def sync_operational_data(
         "target": target,
         "mode": mode,
         "dry_run": dry_run,
+        "reference_date": today.isoformat(),
         "executed_at": datetime.now(timezone.utc).isoformat(),
         "subway": None,
         "calendar": None,
+        "subway_changed": False,
         "any_data_changed": False,
+        "max_actual_date": None,
+        "gap_days": None,
     }
 
     # 1. KASI 특일 동기화 + calendar_master.parquet 자동 갱신
@@ -548,8 +560,26 @@ def sync_operational_data(
             http_get=http_get,
         )
         manifest["subway"] = subway_summary
+        manifest["subway_changed"] = bool(subway_summary["changed"])
+        manifest["max_actual_date"] = subway_summary.get("max_actual_date")
         if subway_summary["changed"]:
             manifest["any_data_changed"] = True
+    else:
+        persisted_state = load_ingestion_state(effective_state_path)
+        persisted_dates = [
+            str(meta.get("max_date"))
+            for meta in persisted_state.get("subway", {}).get("years", {}).values()
+            if isinstance(meta, dict) and meta.get("max_date")
+        ]
+        manifest["max_actual_date"] = max(persisted_dates) if persisted_dates else None
+
+    if manifest["max_actual_date"]:
+        try:
+            manifest["gap_days"] = (
+                today - date.fromisoformat(str(manifest["max_actual_date"]))
+            ).days
+        except ValueError:
+            manifest["gap_days"] = None
 
     if manifest_path is not None and not dry_run:
         atomic_write_json(manifest_path, manifest)

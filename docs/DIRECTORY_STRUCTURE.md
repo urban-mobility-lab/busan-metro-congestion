@@ -10,7 +10,9 @@ busan-metro-congestion/
 ├── .github/
 │   ├── ISSUE_TEMPLATE/            # GitHub Issue 템플릿 (feat.md, fix.md, docs_chore.md)
 │   ├── workflows/
-│   │   └── ci.yml                 # GitHub Actions CI 워크플로우 (uv 기반 린트/포맷 및 pytest 테스트 검증)
+│   │   ├── ci.yml                 # GitHub Actions CI 워크플로우 (uv 기반 린트/포맷 및 pytest 테스트 검증)
+│   │   ├── sync-and-train.yml     # 일일 01:00 KST 수집·드리프트 진단·조건부 GPU 학습 및 승격 워크플로우
+│   │   └── batch-predict.yml      # 일일 05:00 KST 및 승격 직후 2-Tier 배치 추론 워크플로우
 │   └── pull_request_template.md   # GitHub PR 체크리스트 템플릿
 │
 ├── .dockerignore                  # Docker 이미지 빌드 제외 대상 정의
@@ -49,14 +51,22 @@ busan-metro-congestion/
 │   │   ├── promotion_gate.py      # Champion vs Challenger 진단 및 3구간 승격 게이트
 │   │   └── predict.py             # 2-Tier 행별 자동 라우팅 배치 추론, 스키마 검증 및 원자적 저장
 │   │
-│   └── api/                       # 사전 추론 예측 결과 조회 및 자연어 AUI REST API (FastAPI, /api/v1)
+│   ├── api/                       # 사전 추론 예측 결과 조회 및 자연어 AUI REST API (FastAPI, /api/v1)
+│   │   ├── __init__.py
+│   │   ├── app.py                 # create_app() 앱 팩토리 및 라우트 정의
+│   │   ├── aui.py                 # PR #38 Skill 기반 자연어 질의응답(Ollama Stateless + 세션 격리)
+│   │   ├── predictions.py         # predictions.parquet 로드·스키마 검증·조회 (mtime 기반 재로드)
+│   │   ├── stations.py            # station_master.parquet 기반 역 목록
+│   │   ├── schemas.py             # 요청/응답 스키마 (조회 + 자연어 AUI)
+│   │   └── errors.py              # {"code", "message"} 오류 응답 처리
+│   │
+│   └── ops/                       # 운영 MLOps 오케스트레이션, 드리프트 모니터링 및 AI Supervisor
 │       ├── __init__.py
-│       ├── app.py                 # create_app() 앱 팩토리 및 라우트 정의
-│       ├── aui.py                 # PR #38 Skill 기반 자연어 질의응답(Ollama Stateless + 세션 격리)
-│       ├── predictions.py         # predictions.parquet 로드·스키마 검증·조회 (mtime 기반 재로드)
-│       ├── stations.py            # station_master.parquet 기반 역 목록
-│       ├── schemas.py             # 요청/응답 스키마 (조회 + 자연어 AUI)
-│       └── errors.py              # {"code", "message"} 오류 응답 처리
+│       ├── orchestrator.py        # 3단계 상태 머신(normal/degraded/blocked), DAG 제어, Staging 원자적 승격
+│       ├── monitor.py             # 데이터 건강검진(역·시간 결측·0값 폭증) 및 실현 예측 오차 드리프트 진단
+│       ├── agent.py               # Stateless Bounded Tool-Use AI Supervisor (Ollama + Allowlist 4종 + Fail-Safe)
+│       ├── gpu_lock.py            # artifacts/.gpu.lock 상호 배제 락 및 Ollama keep_alive=0 VRAM 언로드
+│       └── reporter.py            # 로컬 Markdown 리포트 영속화 및 GitHub Issue 발행기
 │
 ├── skills/                        # 자연어 AUI용 프롬프트 형식 Skill
 │   └── busan-metro/
@@ -69,8 +79,10 @@ busan-metro-congestion/
 ├── artifacts/                     # 모델 산출물 및 평가 결과 저장소
 │   ├── baseline/
 │   │   ├── checkpoints/           # 2-Tier 모델 가중치(Tier 1b/Tier 0), 인코더(타깃·프로파일) 및 매니페스트 (.gitignore 격리)
+│   │   ├── checkpoints_staging/   # gray_zone 후보 스테이징 체크포인트 및 무결성 매니페스트 (.gitignore 격리)
 │   │   ├── metrics.json           # 운영 2-Tier 모델 평가 지표 파일
 │   │   └── eval_comparison.json   # Champion vs Challenger 진단 및 승격 게이트 결과 파일
+│   ├── ops/                       # 운영 상태(ops_state.json), 실행 매니페스트 및 AI 리포트 (.gitignore 격리)
 │   └── ablation/                  # 연구 파이프라인 홀드아웃 비교 평가 산출물 (JSON·Markdown)
 │       └── checkpoints/           # 연구 모델 예측 캐시 (.gitignore 격리)
 │
