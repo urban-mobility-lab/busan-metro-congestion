@@ -371,9 +371,12 @@ def test_station_profile_encoder_oof_leakage_fallback_hierarchy_and_errors(
     ).select(PROFILE_FEATURES)
     assert not other_days_clean.equals(other_days_spiked)
 
-    # 2) 3단계 폴백 계층 검증 (관측 역 미관측 요일 -> daytype -> station_mean -> 미관측 역 global_mean)
-    #    월요일(2024-01-01, 평일 설정)과 화요일(2024-01-02)만 학습해 수요일(미관측 weekday, 관측 daytype=0)과
-    #    토요일(미관측 weekday & daytype=1 -> _stn_mean), 미관측 역 999(global_mean) 검증
+    # 2) 스무딩 수식 정합성 및 3단계 폴백 계층 검증
+    #    화요일(2024-01-02)과 수요일(2024-01-03)만 학습해
+    #    - 관측 (역101, 화요일/평일): (sum + smoothing * stn_mean) / (n + smoothing) 수식 직접 대조
+    #    - 목요일(미관측 weekday, 관측 daytype=0) -> profile_stn_daytype_hour 폴백
+    #    - 토요일(미관측 weekday & daytype=1) -> _stn_mean 폴백
+    #    - 미관측 역 999 -> global_mean 폴백
     narrow_train = make_synthetic_operational_df(
         date(2024, 1, 2), days=2, stations=(101, 102)
     ).with_columns(pl.lit(False).alias("is_holiday"))
@@ -382,6 +385,9 @@ def test_station_profile_encoder_oof_leakage_fallback_hierarchy_and_errors(
 
     test_probe = pl.concat(
         [
+            make_synthetic_operational_df(
+                date(2024, 1, 2), days=1, stations=(101,)
+            ),  # 화(관측 wd=2 & dt=0)
             make_synthetic_operational_df(
                 date(2024, 1, 4), days=1, stations=(101,)
             ),  # 목(미관측 wd, 관측 dt=0)
@@ -394,6 +400,36 @@ def test_station_profile_encoder_oof_leakage_fallback_hierarchy_and_errors(
         ]
     ).with_columns(pl.lit(False).alias("is_holiday"))
     te_out = enc_narrow.transform(test_probe)
+
+    stn_101_mean = float(
+        narrow_train.filter(pl.col("station_id") == 101)[TARGET_COL].mean()
+    )
+    # 관측 (역101, 화요일/평일, 9시) 스무딩 수식 직접 검증
+    obs_dt_vals = narrow_train.filter(
+        (pl.col("station_id") == 101) & (pl.col("hour") == 9)
+    )[TARGET_COL].to_numpy()
+    expected_dt_9 = (float(obs_dt_vals.sum()) + 5.0 * stn_101_mean) / (
+        len(obs_dt_vals) + 5.0
+    )
+    obs_wd_vals = narrow_train.filter(
+        (pl.col("station_id") == 101)
+        & (pl.col("date") == date(2024, 1, 2))
+        & (pl.col("hour") == 9)
+    )[TARGET_COL].to_numpy()
+    expected_wd_9 = (float(obs_wd_vals.sum()) + 5.0 * stn_101_mean) / (
+        len(obs_wd_vals) + 5.0
+    )
+    tue_101_h9 = te_out.filter(
+        (pl.col("station_id") == 101)
+        & (pl.col("date") == date(2024, 1, 2))
+        & (pl.col("hour") == 9)
+    )
+    assert tue_101_h9["profile_stn_daytype_hour"][0] == pytest.approx(
+        expected_dt_9, rel=1e-5
+    )
+    assert tue_101_h9["profile_stn_weekday_hour"][0] == pytest.approx(
+        expected_wd_9, rel=1e-5
+    )
 
     thu_101 = te_out.filter(
         (pl.col("station_id") == 101) & (pl.col("date") == date(2024, 1, 4))
@@ -408,9 +444,6 @@ def test_station_profile_encoder_oof_leakage_fallback_hierarchy_and_errors(
     sat_101 = te_out.filter(
         (pl.col("station_id") == 101) & (pl.col("date") == date(2024, 1, 6))
     )
-    stn_101_mean = float(
-        narrow_train.filter(pl.col("station_id") == 101)[TARGET_COL].mean()
-    )
     np.testing.assert_allclose(
         sat_101["profile_stn_daytype_hour"].to_numpy(), stn_101_mean, rtol=1e-4
     )
@@ -424,16 +457,24 @@ def test_station_profile_encoder_oof_leakage_fallback_hierarchy_and_errors(
             unseen_999[col].to_numpy(), enc_narrow.global_mean, rtol=1e-4
         )
 
-    # 3) Parquet 저장·복원 정합성
+    # 3) Parquet 저장·복원 정합성 및 transform() 입력 행 순서 보존(maintain_order='left')
     saved = enc_clean.save_mapping(tmp_path / "station_profiles.parquet")
     reloaded = StationProfileEncoder.load_mapping(saved)
     test_eval = make_synthetic_operational_df(
         date(2024, 2, 1), days=5, stations=(101, 999)
     )
-    assert (
-        enc_clean.transform(test_eval)
-        .select(PROFILE_FEATURES)
-        .equals(reloaded.transform(test_eval).select(PROFILE_FEATURES))
+    transformed_clean = enc_clean.transform(test_eval)
+    assert transformed_clean.select(PROFILE_FEATURES).equals(
+        reloaded.transform(test_eval).select(PROFILE_FEATURES)
+    )
+    perm_enc = np.random.default_rng(17).permutation(len(test_eval)).tolist()
+    shuffled_eval = test_eval[perm_enc]
+    transformed_shuffled = reloaded.transform(shuffled_eval)
+    assert transformed_shuffled.select(["station_id", "date", "hour"]).equals(
+        shuffled_eval.select(["station_id", "date", "hour"])
+    )
+    assert transformed_shuffled.select(PROFILE_FEATURES).equals(
+        transformed_clean[perm_enc].select(PROFILE_FEATURES)
     )
 
     # 4) 단일 날짜(eff_splits < 2) 및 실패 경로 검증
@@ -496,18 +537,73 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     assert np.isfinite(p0).all() and (p0 >= 0.0).all()
     assert calculate_rmse(y_test, p0) < float(np.std(y_test))
 
-    # 셔플된 target_df에서도 행 단위 1:1 정렬 일치 검증
+    # 셔플된 target_df에서도 행 단위 1:1 정렬 일치 및 다중 배치(batch_size < N) 수치 일치 검증
     perm = np.random.default_rng(123).permutation(len(test_df))
     shuffled_test = test_df[perm.tolist()]
     p0_shuffled = predict_day_ahead_bundle(b0, shuffled_test, device=CPU)
     np.testing.assert_allclose(p0_shuffled, p0[perm], rtol=1e-5, atol=1e-4)
+
+    p0_batched = predict_day_ahead_bundle(b0, test_df, batch_size=4, device=CPU)
+    np.testing.assert_allclose(p0_batched, p0, rtol=1e-5, atol=1e-4)
+
+    # 동일 시드 재현성(결정론성) 및 상이 시드 구별 검증
+    b0_same_a = fit_day_ahead_bundle(
+        train_df.filter(pl.col("date") <= date(2023, 1, 20)),
+        mode="zero_lag",
+        gap_days=GAP_DAYS,
+        hidden_dim=12,
+        embedding_dim=6,
+        num_layers=1,
+        dropout=0.0,
+        lr=3e-3,
+        weight_decay=1e-4,
+        epochs=2,
+        batch_size=16,
+        seeds=(42,),
+        device=CPU,
+    )
+    b0_same_b = fit_day_ahead_bundle(
+        train_df.filter(pl.col("date") <= date(2023, 1, 20)),
+        mode="zero_lag",
+        gap_days=GAP_DAYS,
+        hidden_dim=12,
+        embedding_dim=6,
+        num_layers=1,
+        dropout=0.0,
+        lr=3e-3,
+        weight_decay=1e-4,
+        epochs=2,
+        batch_size=16,
+        seeds=(42,),
+        device=CPU,
+    )
+    b0_diff = fit_day_ahead_bundle(
+        train_df.filter(pl.col("date") <= date(2023, 1, 20)),
+        mode="zero_lag",
+        gap_days=GAP_DAYS,
+        hidden_dim=12,
+        embedding_dim=6,
+        num_layers=1,
+        dropout=0.0,
+        lr=3e-3,
+        weight_decay=1e-4,
+        epochs=2,
+        batch_size=16,
+        seeds=(99,),
+        device=CPU,
+    )
+    p0_repro_a = predict_day_ahead_bundle(b0_same_a, test_df.head(48), device=CPU)
+    p0_repro_b = predict_day_ahead_bundle(b0_same_b, test_df.head(48), device=CPU)
+    p0_repro_diff = predict_day_ahead_bundle(b0_diff, test_df.head(48), device=CPU)
+    np.testing.assert_allclose(p0_repro_a, p0_repro_b, rtol=1e-6, atol=1e-6)
+    assert not np.allclose(p0_repro_a, p0_repro_diff)
 
     ckpt0 = b0.save(tmp_path / "tier0_day_ahead.pt")
     b0_loaded = DayAheadBundle.load(ckpt0, device=CPU)
     p0_loaded = predict_day_ahead_bundle(b0_loaded, test_df, device=CPU)
     np.testing.assert_allclose(p0, p0_loaded, rtol=1e-5, atol=1e-4)
 
-    # 미관측 역(999) 추론: 유한·양수 범위
+    # 미관측 역(999) 추론: <UNK> 슬롯 기반 유한·양수 범위
     unseen_test = make_synthetic_operational_df(
         date(2024, 4, 11), days=2, stations=(999,)
     )
@@ -515,26 +611,54 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     assert len(p0_unseen) == len(unseen_test)
     assert np.isfinite(p0_unseen).all() and float(p0_unseen.mean()) > 100.0
 
-    # 빈 DataFrame 및 부분 시간대 폴백(전부 불완전 / 완전+부분 혼합)
+    # 빈 DataFrame 및 부분 시간대 폴백(전부 불완전 / 완전+부분 혼합)의 정확한 prof_dt 폴백 수식 대조
     assert len(predict_day_ahead_bundle(b0_loaded, test_df.head(0), device=CPU)) == 0
+
+    def _expected_prof_dt_fallback(
+        bundle: DayAheadBundle, sub_df: pl.DataFrame
+    ) -> np.ndarray:
+        work = add_day_type(sub_df) if "day_type" not in sub_df.columns else sub_df
+        s_idx = np.array(
+            [
+                bundle.station_to_idx.get(int(s), bundle.unk_idx)
+                for s in work["station_id"].to_list()
+            ],
+            dtype=np.int64,
+        )
+        dt_arr = work["day_type"].to_numpy().astype(np.int64)
+        hr_arr = np.clip(work["hour"].to_numpy().astype(np.int64) - 1, 0, 23)
+        return np.clip(
+            bundle.prof_dt[s_idx, dt_arr, hr_arr].astype(np.float64), 0.0, None
+        )
 
     partial_only = test_df.filter(pl.col("hour") <= 5)
     p0_partial = predict_day_ahead_bundle(b0_loaded, partial_only, device=CPU)
-    assert len(p0_partial) == len(partial_only)
-    assert np.isfinite(p0_partial).all() and float(p0_partial.mean()) > 100.0
+    np.testing.assert_allclose(
+        p0_partial,
+        _expected_prof_dt_fallback(b0_loaded, partial_only),
+        rtol=1e-5,
+        atol=1e-4,
+    )
 
     first_test_day = test_df["date"].min()
-    mixed_df = pl.concat(
-        [
-            test_df.filter(pl.col("date") == first_test_day),
-            test_df.filter((pl.col("date") > first_test_day) & (pl.col("hour") <= 3)),
-        ]
+    complete_part = test_df.filter(pl.col("date") == first_test_day)
+    partial_part = test_df.filter(
+        (pl.col("date") > first_test_day) & (pl.col("hour") <= 3)
     )
+    mixed_df = pl.concat([complete_part, partial_part])
     p0_mixed = predict_day_ahead_bundle(b0_loaded, mixed_df, device=CPU)
     assert len(p0_mixed) == len(mixed_df)
-    assert np.isfinite(p0_mixed).all() and (p0_mixed >= 0.0).all()
+    # 완전일 행은 신경망 예측과 일치, 부분일 행은 prof_dt 폴백 수식과 정확히 일치해야 함
+    expected_complete = predict_day_ahead_bundle(b0_loaded, complete_part, device=CPU)
+    expected_partial = _expected_prof_dt_fallback(b0_loaded, partial_part)
+    np.testing.assert_allclose(
+        p0_mixed[: len(complete_part)], expected_complete, rtol=1e-5, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        p0_mixed[len(complete_part) :], expected_partial, rtol=1e-5, atol=1e-4
+    )
 
-    # 2. Tier 1b (Gap-Safe 77d + YoY): 멀티 시드 학습, 누출 차단, 인코더 결측 폴백, 직렬화
+    # 2. Tier 1b (Gap-Safe 77d + YoY): 멀티 시드 학습, 음·양성 경계, 역 격리, 인코더 결측 폴백, 직렬화
     t1_train = train_df.filter(
         pl.all_horizontal([pl.col(c).is_not_null() for c in GAP_SAFE_HISTORY_FEATURES])
     )
@@ -556,7 +680,7 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     assert np.isfinite(p1).all() and (p1 >= 0.0).all()
     assert calculate_rmse(y_test, p1) < float(np.std(y_test))
 
-    # Tier 1b 공백 구간 미래 실적 변조 시 예측 완전 불변 (누출 차단)
+    # Tier 1b 음성 경계(누출 차단): 공백 구간(D-(GAP_DAYS-1) 이후) 미래 실적 변조 시 예측 완전 불변
     probe_day = test_df["date"].min()
     assert isinstance(probe_day, date)
     probe_df = test_df.filter(pl.col("date") == probe_day)
@@ -572,15 +696,92 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     )
     np.testing.assert_allclose(p1_clean, p1_mutated, rtol=1e-6, atol=1e-6)
 
-    # 인코더 창이 결측인 행(valid_mask=False)은 base_ratio 폴백으로 크래시 없이 유한값 반환
+    # Tier 1b 양성 경계: 정확히 D-GAP_DAYS 이력을 변조하면 인코더 입력 변화로 예측이 실제로 변경됨
+    mutated_exact_hist = enriched.with_columns(
+        pl.when(pl.col("date") == probe_day - timedelta(days=GAP_DAYS))
+        .then(pl.col(TARGET_COL) * 5.0 + 2000.0)
+        .otherwise(pl.col(TARGET_COL))
+        .alias(TARGET_COL)
+    )
+    p1_exact_mutated = predict_day_ahead_bundle(
+        b1, probe_df, history_df=mutated_exact_hist, device=CPU
+    )
+    assert not np.allclose(p1_clean, p1_exact_mutated)
+
+    # Tier 1b 역사 경계 격리: 역 102 이력만 극단 변조해도 역 101 예측은 완전 불변
+    mutated_stn102_hist = enriched.with_columns(
+        pl.when(pl.col("station_id") == 102)
+        .then(pl.col(TARGET_COL) * 10.0 + 5000.0)
+        .otherwise(pl.col(TARGET_COL))
+        .alias(TARGET_COL)
+    )
+    probe_101 = probe_df.filter(pl.col("station_id") == 101)
+    p1_101_clean = predict_day_ahead_bundle(
+        b1, probe_101, history_df=enriched, device=CPU
+    )
+    p1_101_other_mutated = predict_day_ahead_bundle(
+        b1, probe_101, history_df=mutated_stn102_hist, device=CPU
+    )
+    np.testing.assert_allclose(p1_101_clean, p1_101_other_mutated, rtol=1e-6, atol=1e-6)
+
+    # 인코더 창이 결측인 행(valid_mask=False)은 base_ratio * scale 폴백 수식과 정확히 일치
     incomplete_hist = enriched.filter(
         pl.col("date") != probe_day - timedelta(days=GAP_DAYS + 2)
     )
     p1_fallback = predict_day_ahead_bundle(
         b1, probe_df, history_df=incomplete_hist, device=CPU
     )
-    assert len(p1_fallback) == len(probe_df)
-    assert np.isfinite(p1_fallback).all() and float(p1_fallback.mean()) > 100.0
+    expected_t1_fallback = np.clip(
+        0.5 * _expected_prof_dt_fallback(b1, probe_df)
+        + 0.5 * probe_df["yoy_scaled_lag_364d"].to_numpy().astype(np.float64),
+        0.0,
+        None,
+    )
+    np.testing.assert_allclose(p1_fallback, expected_t1_fallback, rtol=1e-5, atol=1e-4)
+
+    # history_df=None일 때 train_df 자체를 이력으로 사용하는 경로 및 non_zero_yoy 필터 검증
+    b1_self_hist = fit_day_ahead_bundle(
+        train_df,
+        mode="gap77_yoy",
+        history_df=None,
+        gap_days=GAP_DAYS,
+        hidden_dim=12,
+        embedding_dim=6,
+        num_layers=1,
+        dropout=0.0,
+        lr=2e-3,
+        weight_decay=1e-4,
+        epochs=1,
+        batch_size=32,
+        seeds=(42,),
+        device=CPU,
+    )
+    assert len(b1_self_hist.models) == 1
+    p1_self_hist = predict_day_ahead_bundle(
+        b1_self_hist, probe_df, history_df=enriched, device=CPU
+    )
+    assert len(p1_self_hist) == len(probe_df) and np.isfinite(p1_self_hist).all()
+
+    zero_yoy_train = t1_train.with_columns(
+        pl.lit(0.0, dtype=pl.Float32).alias("lag_364d")
+    )
+    with pytest.raises(ValueError, match="유효 168시간 인코더"):
+        fit_day_ahead_bundle(
+            zero_yoy_train,
+            mode="gap77_yoy",
+            history_df=enriched,
+            gap_days=GAP_DAYS,
+            hidden_dim=12,
+            embedding_dim=6,
+            num_layers=1,
+            dropout=0.0,
+            lr=2e-3,
+            weight_decay=1e-4,
+            epochs=1,
+            batch_size=32,
+            seeds=(42,),
+            device=CPU,
+        )
 
     ckpt1 = b1.save(tmp_path / "tier1b_day_ahead.pt")
     b1_loaded = DayAheadBundle.load(ckpt1, device=CPU)
@@ -624,17 +825,31 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
 
 
 def test_day_ahead_config_loading_and_strict_validation(tmp_path: Path):
-    """Day-Ahead 모델이 자체 하드코딩 대신 configs/config.yaml의 티어별 설정을 로드하고 누락 시 실패함을 검증합니다."""
-    t0_cfg, t0_gap = load_day_ahead_config("zero_lag")
-    t1_cfg, t1_gap = load_day_ahead_config("gap77_yoy")
-    assert t0_gap == GAP_DAYS and t1_gap == GAP_DAYS
-    assert t0_cfg["hidden_dim"] != t1_cfg["hidden_dim"]
-    assert t0_cfg["epochs"] != t1_cfg["epochs"]
+    """Day-Ahead 모델이 configs/config.yaml의 티어별 설정을 로드·병합하고 누락 시 실패함을 검증합니다."""
+    # 운영 configs/config.yaml 필수 키·양수 범위 정상 로드 검증 (우연한 티어 간 값 차이에는 비의존)
+    required_keys = {
+        "hidden_dim",
+        "embedding_dim",
+        "num_layers",
+        "dropout",
+        "lr",
+        "weight_decay",
+        "epochs",
+        "batch_size",
+        "seeds",
+    }
+    for mode in ("zero_lag", "gap77_yoy"):
+        cfg_da, gap = load_day_ahead_config(mode)
+        assert gap > 0
+        assert required_keys.issubset(cfg_da.keys())
+        assert int(cfg_da["hidden_dim"]) > 0
+        assert int(cfg_da["epochs"]) > 0
+        assert len(cfg_da["seeds"]) >= 1
 
-    # 사용자 지정 YAML에서 하이퍼파라미터를 그대로 로드해 번들 학습에 반영하는지 검증
+    # 사용자 지정 YAML에서 Tier 0 / Tier 1b 하이퍼파라미터를 격리 로드해 번들 학습에 반영하는지 검증
     custom_cfg = {
         "model": {
-            "gap_days": 91,
+            "gap_days": 84,
             "tier0": {
                 "day_ahead": {
                     "hidden_dim": 14,
@@ -666,27 +881,103 @@ def test_day_ahead_config_loading_and_strict_validation(tmp_path: Path):
     cfg_path = tmp_path / "da_custom.yaml"
     cfg_path.write_text(yaml.safe_dump(custom_cfg), encoding="utf-8")
 
+    # 1) Tier 0 (zero_lag) YAML 자동 로드
     train_df = make_synthetic_operational_df(
         date(2024, 1, 1), days=10, stations=(101, 102)
     )
-    bundle = fit_day_ahead_bundle(
+    bundle_t0 = fit_day_ahead_bundle(
         train_df,
         mode="zero_lag",
         config_path=cfg_path,
         device=CPU,
     )
-    assert bundle.gap_days == 91
-    assert bundle.arch_config["hidden_dim"] == 14
-    assert bundle.arch_config["embedding_dim"] == 7
-    assert bundle.arch_config["num_layers"] == 1
-    assert bundle.arch_config["dropout"] == pytest.approx(0.05)
-    assert len(bundle.models) == 2
+    assert bundle_t0.gap_days == 84
+    assert bundle_t0.arch_config["hidden_dim"] == 14
+    assert bundle_t0.arch_config["embedding_dim"] == 7
+    assert bundle_t0.arch_config["num_layers"] == 1
+    assert bundle_t0.arch_config["dropout"] == pytest.approx(0.05)
+    assert len(bundle_t0.models) == 2
 
-    # 실패 경로: 미지원 모드, 미존재 파일, 필수 섹션/키 누락 및 null 값
+    # 2) Tier 1b (gap77_yoy) YAML 자동 로드
+    t1_raw = make_synthetic_operational_df(date(2023, 1, 1), days=400, stations=(101,))
+    t1_enriched = add_gap_safe_features(add_day_type(t1_raw), gap_days=84)
+    t1_valid = t1_enriched.filter(
+        pl.all_horizontal([pl.col(c).is_not_null() for c in GAP_SAFE_HISTORY_FEATURES])
+    )
+    bundle_t1 = fit_day_ahead_bundle(
+        t1_valid,
+        mode="gap77_yoy",
+        history_df=t1_enriched,
+        config_path=cfg_path,
+        device=CPU,
+    )
+    assert bundle_t1.gap_days == 84
+    assert bundle_t1.arch_config["hidden_dim"] == 20
+    assert bundle_t1.arch_config["embedding_dim"] == 10
+    assert bundle_t1.arch_config["num_layers"] == 2
+    assert bundle_t1.arch_config["dropout"] == pytest.approx(0.2)
+    assert len(bundle_t1.models) == 1
+
+    # 3) 부분 인자 오버라이드: 명시 인자는 유지하고 미지정 인자만 YAML에서 로드
+    bundle_partial = fit_day_ahead_bundle(
+        train_df,
+        mode="zero_lag",
+        hidden_dim=10,
+        seeds=(7,),
+        config_path=cfg_path,
+        device=CPU,
+    )
+    assert bundle_partial.arch_config["hidden_dim"] == 10
+    assert len(bundle_partial.models) == 1
+    assert bundle_partial.arch_config["embedding_dim"] == 7
+    assert bundle_partial.gap_days == 84
+
+    # 4) 모든 하이퍼파라미터 명시 전달 시(need_cfg=False) config_path 미존재여도 파일 접근 없이 정상 실행
+    bundle_explicit = fit_day_ahead_bundle(
+        train_df,
+        mode="zero_lag",
+        gap_days=77,
+        hidden_dim=8,
+        embedding_dim=4,
+        num_layers=1,
+        dropout=0.0,
+        lr=0.003,
+        weight_decay=0.0001,
+        epochs=1,
+        batch_size=16,
+        seeds=(42,),
+        config_path=tmp_path / "non_existent_should_not_be_opened.yaml",
+        device=CPU,
+    )
+    assert bundle_explicit.arch_config["hidden_dim"] == 8
+    assert bundle_explicit.gap_days == 77
+
+    # 5) 실패 경로: 미지원 모드, 미존재 파일, 필수 섹션(gap_days / tier / day_ahead) 및 키 누락·null 값
     with pytest.raises(ValueError, match="지원하지 않는"):
         load_day_ahead_config("unknown", config_path=cfg_path)
     with pytest.raises(FileNotFoundError):
         load_day_ahead_config("zero_lag", config_path=tmp_path / "missing.yaml")
+
+    no_gap_cfg = tmp_path / "no_gap.yaml"
+    no_gap_cfg.write_text(
+        yaml.safe_dump({"model": {"tier0": {"day_ahead": {}}}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="gap_days"):
+        load_day_ahead_config("zero_lag", config_path=no_gap_cfg)
+
+    no_tier_cfg = tmp_path / "no_tier.yaml"
+    no_tier_cfg.write_text(
+        yaml.safe_dump({"model": {"gap_days": 77}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="model.tier1b"):
+        load_day_ahead_config("gap77_yoy", config_path=no_tier_cfg)
+
+    no_da_cfg = tmp_path / "no_da.yaml"
+    no_da_cfg.write_text(
+        yaml.safe_dump({"model": {"gap_days": 77, "tier0": {}}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="day_ahead"):
+        load_day_ahead_config("zero_lag", config_path=no_da_cfg)
 
     missing_key_cfg = tmp_path / "missing_key.yaml"
     missing_key_cfg.write_text(
@@ -785,7 +1076,7 @@ def test_attach_inference_gap_safe_features_parity_completeness_and_errors():
     )
     assert enriched_no_filter["_tier1b_eligible"].all()
 
-    # 3) 14일 인코더 창 중 하루가 23시간(1시간 누락)이면 해당 역·날짜는 _tier1b_eligible=False
+    # 3) 최근 7일 인코더 창 또는 전년 동기(YoY) 7일 인코더 창 중 하루가 23시간(1시간 누락)이면 해당 역만 비적격
     broken_day = target_day - timedelta(days=GAP_DAYS + 3)
     broken_history = history.filter(
         ~(
@@ -802,6 +1093,51 @@ def test_attach_inference_gap_safe_features_parity_completeness_and_errors():
     )
     assert all(
         broken_out.filter(pl.col("station_id") == 102)["_tier1b_eligible"].to_list()
+    )
+
+    broken_yoy_day = target_day - timedelta(days=YOY_LAG_DAYS + 3)
+    broken_yoy_history = history.filter(
+        ~(
+            (pl.col("station_id") == 101)
+            & (pl.col("date") == broken_yoy_day)
+            & (pl.col("hour") == 12)
+        )
+    )
+    broken_yoy_out, _ = attach_inference_gap_safe_features(
+        inf_grid, broken_yoy_history, trained_station_ids={101, 102}, gap_days=GAP_DAYS
+    )
+    assert not any(
+        broken_yoy_out.filter(pl.col("station_id") == 101)["_tier1b_eligible"].to_list()
+    )
+    assert all(
+        broken_yoy_out.filter(pl.col("station_id") == 102)["_tier1b_eligible"].to_list()
+    )
+
+    # 3-b) 비표준 gap_days=84 경계 검증 (max_actual + 84d 적격, +85d 비적격)
+    custom_gap = 84
+    g84_ok = make_synthetic_operational_df(
+        max_actual + timedelta(days=custom_gap), days=1, stations=(101,)
+    )
+    g84_over = make_synthetic_operational_df(
+        max_actual + timedelta(days=custom_gap + 1), days=1, stations=(101,)
+    )
+    grid_84 = (
+        pl.concat([g84_ok, g84_over])
+        .rename({"date": "target_date", "hour": "target_hour"})
+        .drop(TARGET_COL)
+    )
+    out_84, _ = attach_inference_gap_safe_features(
+        grid_84, history, trained_station_ids={101}, gap_days=custom_gap
+    )
+    assert all(
+        out_84.filter(pl.col("target_date") == max_actual + timedelta(days=custom_gap))[
+            "_tier1b_eligible"
+        ].to_list()
+    )
+    assert not any(
+        out_84.filter(
+            pl.col("target_date") == max_actual + timedelta(days=custom_gap + 1)
+        )["_tier1b_eligible"].to_list()
     )
 
     # 4) gap <= 77일이어도 전년 동기(lag_364d/371d)가 부족하면 _tier1b_eligible=False
