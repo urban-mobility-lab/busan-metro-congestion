@@ -8,16 +8,16 @@
 - 테스트는 Git 추적 데이터(`data/samples/`, `data/reference/`)만 사용한다. `data/raw/`, `data/interim/`, `data/features/`, `data/processed/`는 Git에서 제외되어 CI에 없다.
 - `data/raw/`, `data/processed/` 등 원천·전처리 파일 부재 시 `data/samples/`로 암묵적 폴백하지 않고 `FileNotFoundError`로 명시 실패한다(테스트에서만 경로 인자로 명시 주입).
 - 룩업·마스터 참조 테이블은 `data/reference/`를 사용한다. OpenAPI 활용가이드 문서는 `data/raw/` 각 도메인 하위 폴더에 있다(로컬 전용, Git 미추적).
-- 가중치·스케일러·Optuna DB 등 체크포인트 산출물은 `artifacts/**/checkpoints/`에 격리(Git 미추적)하며, 평가 리포트(JSON/Markdown)는 각 실험 폴더(`artifacts/baseline/`, `artifacts/ablation/`)에 저장한다.
+- 가중치·인코더·매니페스트·Optuna DB 등 체크포인트 산출물은 `artifacts/**/checkpoints/`에 격리(Git 미추적)하며, 평가 리포트(JSON/Markdown)는 각 실험 폴더(`artifacts/baseline/`, `artifacts/ablation/`)에 저장한다.
 - 일회성 스크립트는 `scratch/`에 둔다.
 - `data/` 하위 파일의 원천 인코딩(CP949/UTF-8 BOM/UTF-16)과 줄바꿈은 임의 변환하지 않는다(`.gitattributes` 준수). `data/samples/` 편집 시 개인정보와 서술형 본문을 배제한다(`data/samples/README.md` 준수).
 
 ## 아키텍처 및 도메인 불변식
 
 - 의존성 방향: `scripts/`(수집·빌더·Ablation 연구)는 `busan_metro_congestion/`을 import할 수 있지만, `busan_metro_congestion/`은 `scripts/`를 import하지 않는다.
-- 2-Track 호라이즌: `short`(<=12h, 기상 포함 25종)와 `long`(>12h, Weather-Free 17종)을 분리 유지한다. `short` 입력에 `lead_time_hours > 12` 또는 기상 결측의 임의 0 대치를 금지한다(`validate_short_horizon_lead_time` 준수).
-- Random Forest는 대용량 추론 SIMD hang 방지를 위해 scikit-learn `RandomForestRegressor` 직접 사용 대신 `SafeRandomForestRegressor`를 사용한다.
-- 시계열 누출 방지·경계 격리·재현성: 무작위 셔플 분할 금지, 스케일러·타깃 인코더는 학습셋 기준 적합, `MetroSlidingWindowDataset` 생성 시 `station_ids` 전달로 역사 경계 혼합 차단, 학습·실험 진입점에서 `busan_metro_congestion.config.set_seed()` 호출.
+- 2-Track 호라이즌: `short`(<=12h, 기상 포함 25종)와 `long`(>12h, Weather-Free 17종)을 분리 유지한다. `short` 입력에 12시간 초과 리드타임이나 기상 결측의 임의 0 대치를 금지한다(리드타임 검증 준수).
+- Random Forest는 대용량 추론 SIMD hang 방지를 위해 scikit-learn 기본 구현 직접 사용 대신 프로젝트 래퍼(`SafeRandomForestRegressor`)를 사용한다.
+- 시계열 누출 방지·경계 격리·재현성: 무작위 셔플 분할 금지, 정규화·타깃·프로파일 인코더는 학습셋 기준 적합, 시퀀스 구성 시 역사 경계 혼합 차단 및 공백 한도 이후 미래 실적 누출 금지, 학습·실험 진입점에서 전역 시드 고정(`set_seed()`) 호출.
 
 ## 금지
 
