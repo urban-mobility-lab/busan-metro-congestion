@@ -40,14 +40,22 @@ busan-metro-congestion/
 │   │   ├── features.py            # 데이터 결합, Cyclical/Target 인코딩 및 최종 Parquet 출력
 │   │   └── gap_safe.py            # 공백기 내성(77일+YoY) 피처 빌더 및 역별 기저 프로파일 인코더
 │   │
-│   └── modeling/                  # 머신러닝/딥러닝 모델링, 평가 및 배치 추론 모듈
+│   ├── modeling/                  # 머신러닝/딥러닝 모델링, 평가 및 배치 추론 모듈
+│   │   ├── __init__.py
+│   │   ├── baseline.py            # Fast Track: Random Forest / LightGBM 회귀 모델 학습
+│   │   ├── day_ahead_net.py       # 2-Tier Day-Ahead 신경망 (Tier 0 Bi-LSTM, Tier 1b Seq2Seq LSTM)
+│   │   ├── ensemble.py            # Two-Track 가중치 블렌딩 앙상블 (RF + LGBM + Day-Ahead LSTM)
+│   │   ├── metrics.py             # 논문 평가 지표 함수 (MAE, RMSE, R², Pearson r, WAPE, Peak MAE)
+│   │   ├── promotion_gate.py      # Champion vs Challenger 진단 및 3구간 승격 게이트
+│   │   └── predict.py             # 2-Tier 행별 자동 라우팅 배치 추론, 스키마 검증 및 원자적 저장
+│   │
+│   └── api/                       # 사전 추론 예측 결과 조회 REST API (FastAPI, /api/v1)
 │       ├── __init__.py
-│       ├── baseline.py            # Fast Track: Random Forest / LightGBM 회귀 모델 학습
-│       ├── day_ahead_net.py       # 2-Tier Day-Ahead 신경망 (Tier 0 Bi-LSTM, Tier 1b Seq2Seq LSTM)
-│       ├── ensemble.py            # Two-Track 가중치 블렌딩 앙상블 (RF + LGBM + Day-Ahead LSTM)
-│       ├── metrics.py             # 논문 평가 지표 함수 (MAE, RMSE, R², Pearson r, WAPE, Peak MAE)
-│       ├── promotion_gate.py      # Champion vs Challenger 진단 및 3구간 승격 게이트
-│       └── predict.py             # 2-Tier 행별 자동 라우팅 배치 추론, 스키마 검증 및 원자적 저장
+│       ├── app.py                 # create_app() 앱 팩토리 및 라우트 정의
+│       ├── predictions.py         # predictions.parquet 로드·스키마 검증·조회 (mtime 기반 재로드)
+│       ├── stations.py            # station_master.parquet 기반 역 목록
+│       ├── schemas.py             # 요청/응답 스키마
+│       └── errors.py              # {"code", "message"} 오류 응답 처리
 │
 ├── tests/                         # 단위 및 통합 테스트 슈트
 │
@@ -79,6 +87,7 @@ busan-metro-congestion/
 │   └── docker-compose.yml         # GPU 자원 할당 및 볼륨 마운트 정의
 │
 ├── docs/                          # 프로젝트 문서 및 연구 자료
+│   ├── API_SPEC.md                # 사전 추론 예측 결과 조회 REST API 명세
 │   └── DIRECTORY_STRUCTURE.md     # 본 문서 (디렉터리 및 모듈 명세)
 │
 ├── scripts/                       # 데이터 수집, 마스터 빌더 및 2-Track 롤링 평가 CLI 스크립트
