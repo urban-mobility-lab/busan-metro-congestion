@@ -49,13 +49,20 @@ busan-metro-congestion/
 │   │   ├── promotion_gate.py      # Champion vs Challenger 진단 및 3구간 승격 게이트
 │   │   └── predict.py             # 2-Tier 행별 자동 라우팅 배치 추론, 스키마 검증 및 원자적 저장
 │   │
-│   └── api/                       # 사전 추론 예측 결과 조회 REST API (FastAPI, /api/v1)
+│   └── api/                       # 사전 추론 예측 결과 조회 및 자연어 AUI REST API (FastAPI, /api/v1)
 │       ├── __init__.py
 │       ├── app.py                 # create_app() 앱 팩토리 및 라우트 정의
+│       ├── aui.py                 # PR #38 Skill 기반 자연어 질의응답(Ollama Stateless + 세션 격리)
 │       ├── predictions.py         # predictions.parquet 로드·스키마 검증·조회 (mtime 기반 재로드)
 │       ├── stations.py            # station_master.parquet 기반 역 목록
-│       ├── schemas.py             # 요청/응답 스키마
+│       ├── schemas.py             # 요청/응답 스키마 (조회 + 자연어 AUI)
 │       └── errors.py              # {"code", "message"} 오류 응답 처리
+│
+├── skills/                        # 자연어 AUI용 프롬프트 형식 Skill
+│   └── busan-metro/
+│       ├── SKILL.md               # 조회 API 호출 규칙, 역명·호선·시간대 정규화, 예외 안내
+│       └── references/
+│           └── scenarios.md       # 대표 자연어 질의별 기대 호출·응답 검증 시나리오
 │
 ├── tests/                         # 단위 및 통합 테스트 슈트
 │

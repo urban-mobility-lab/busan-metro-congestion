@@ -1,12 +1,43 @@
 services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: busan_metro_ollama
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    environment:
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_NUM_PARALLEL=2
+      - OLLAMA_FLASH_ATTENTION=1
+      - OLLAMA_KV_CACHE_TYPE=q8_0
+    volumes:
+      - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    networks:
+      - busan_metro_net
+
   app:
     build:
       context: ..
       dockerfile: docker/Dockerfile
     container_name: busan_metro_gpu_trainer
+    profiles:
+      - train
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
       - PYTHONUNBUFFERED=1
+      - OLLAMA_BASE_URL=http://ollama:11434
     volumes:
       # 호스트 데이터, 아티팩트 및 설정 저장소 볼륨 마운트
       - ../data:/app/data
@@ -14,6 +45,7 @@ services:
       - ../configs:/app/configs
       - ../scratch:/app/scratch
       - ../scripts:/app/scripts
+      - ../skills:/app/skills:ro
       - ../busan_metro_congestion:/app/busan_metro_congestion
     deploy:
       resources:
@@ -23,3 +55,12 @@ services:
               count: all
               capabilities: [gpu]
     command: busan-metro
+    networks:
+      - busan_metro_net
+
+volumes:
+  ollama_models:
+
+networks:
+  busan_metro_net:
+    driver: bridge

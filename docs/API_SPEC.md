@@ -16,7 +16,7 @@
 | 실행 | `uv run uvicorn busan_metro_congestion.api.app:app` |
 | 대화형 문서 | `GET /docs` (Swagger UI), `GET /openapi.json` |
 | 인증 | 없음 (조회 전용 공개 API) |
-| 지원 메서드 | `GET` 전용 (그 외 메서드는 `405`) |
+| 지원 메서드 | 조회 엔드포인트 `GET` 전용, 자연어 질의응답 `POST /api/v1/chat`, 세션 초기화 `DELETE /api/v1/chat/{session_id}` |
 | 문자 인코딩 | `application/json; charset=utf-8` |
 | 시간대 | 모든 날짜·시각은 KST(UTC+09:00) 기준 |
 
@@ -25,6 +25,7 @@
 | 파일 | 역할 |
 | --- | --- |
 | `api/app.py` | `create_app()` 앱 팩토리, `/api/v1` 라우트 정의 |
+| `api/aui.py` | `skills/busan-metro/SKILL.md` 기반 자연어 AUI 서비스 (Ollama Stateless `/api/chat`, 읽기 전용 4종 도구, 세션 격리) |
 | `api/predictions.py` | 예측 결과 저장소(Parquet) 로드·스키마 검증·조회 |
 | `api/stations.py` | `data/reference/station_master.parquet` 기반 역 목록 |
 | `api/schemas.py` | 요청/응답 Pydantic 스키마 |
@@ -108,6 +109,8 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | 422 | `INVALID_LINE` | `line_num`이 1~4 범위 밖 |
 | 422 | `DATE_OUT_OF_RANGE` | 저장소에 해당 역·날짜의 예측이 없음 (예측 가능 기간 밖) |
 | 503 | `PREDICTION_NOT_READY` | 저장소 파일 부재·빈 저장소·스키마 계약 위반, 처리 중 예기치 못한 오류 |
+| 503 | `MODEL_UPDATING` | GPU 모델 정기 학습 락(`.gpu.lock`) 활성화 중 자연어 질의 수신 |
+| 503 | `LLM_UNAVAILABLE` | 로컬 Ollama 추론 서버 연결 실패·타임아웃·5xx 오류 |
 
 검증 순서는 `파라미터 형식 → hour/line_num 범위 → 역 존재 → 저장소 준비 → 날짜 범위`입니다.
 
@@ -121,6 +124,8 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | GET | `/api/v1/stations` | 역 목록 (노선 필터) |
 | GET | `/api/v1/model-info` | 저장소 메타데이터 (모델 버전, 예측 가능 기간) |
 | GET | `/api/v1/predictions` | 역·날짜·시간대별 예측 승객 수 |
+| POST | `/api/v1/chat` | 자연어 질의응답 (로컬 LLM + 읽기 전용 예측 도구) |
+| DELETE | `/api/v1/chat/{session_id}` | 자연어 대화 세션 이력 초기화 |
 
 ### 4.1 `GET /api/v1/health`
 
@@ -273,9 +278,56 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | `date=2027-01-01` | `422 DATE_OUT_OF_RANGE` — `"2027-01-01은(는) 예측 가능 기간(2026-12-01 ~ 2026-12-05)을 벗어났습니다."` |
 | 저장소 부재·빈 저장소 | `503 PREDICTION_NOT_READY` — `"예측 모델이 준비되지 않았습니다. 잠시 후 다시 시도해 주세요."` |
 
+### 4.5 `POST /api/v1/chat`
+
+`skills/busan-metro/SKILL.md` 규칙과 읽기 전용 예측 조회 도구 4종(`get_model_info`, `search_stations`, `list_stations`, `get_predictions`)을 연결해 로컬 LLM(Ollama) 기반 자연어 질의응답을 수행합니다.
+
+- 매 요청마다 `SKILL.md`, 현재 KST 시각 기준 14일 달력 표, 현재 `model-info`를 시스템 프롬프트에 주입하고 Ollama Stateless `/api/chat`만 호출합니다.
+- `get_predictions` 도구 응답에는 다항 합산 오차 방지를 위한 결정론적 `summary`(`selected_sum_rounded`, `daily_sum_05_24_rounded`, `quiet_top3_06_21`, `peak_hour_05_24`)가 포함됩니다.
+- 허용 목록 외 도구 호출은 `403 TOOL_NOT_ALLOWED`로 차단하며, GPU 학습 락(`.gpu.lock`) 활성화 중에는 LLM을 호출하지 않고 `503 MODEL_UPDATING`을 반환합니다.
+
+**Request Body** — `ChatRequest`
+
+```json
+{
+  "message": "내일 서면역 1호선 출근 시간 이용객 알려 줘",
+  "session_id": "optional-session-id"
+}
+```
+
+**응답 200** — `ChatResponse`
+
+```json
+{
+  "session_id": "7f3c9f...",
+  "answer": "내일(12/1 화) 서면역 1호선 출근 시간(07~09시) 예측은 약 7,201명입니다...",
+  "model": "gemma4:12b",
+  "elapsed_ms": 5420,
+  "tool_calls": [
+    {"tool": "search_stations", "arguments": {"query": "서면역", "line_num": 1}, "status_code": 200},
+    {"tool": "get_predictions", "arguments": {"station_id": 119, "date": "2026-12-01", "hour": [7, 8]}, "status_code": 200}
+  ]
+}
+```
+
+**오류**: `422 INVALID_REQUEST` (빈 질문/형식 오류), `503 MODEL_UPDATING` (정기 학습 중), `503 LLM_UNAVAILABLE` (Ollama 연결 실패·타임아웃)
+
+### 4.6 `DELETE /api/v1/chat/{session_id}`
+
+지정한 `session_id`의 멀티턴 대화 이력을 즉시 삭제합니다.
+
+**응답 200** — `SessionClearResponse`
+
+```json
+{
+  "session_id": "7f3c9f...",
+  "cleared": true
+}
+```
+
 ---
 
-## 5. 테스트 범위 (`tests/test_api.py`)
+## 5. 테스트 범위 (`tests/test_api.py`, `tests/test_aui_chat.py`)
 
 모든 테스트는 `data/samples/predictions/predictions_sample.parquet`와 `data/reference/station_master.parquet`만 사용하며 FastAPI `TestClient`로 오프라인 실행합니다.
 
