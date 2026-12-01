@@ -347,6 +347,8 @@ class AgentOutcome:
     reports: list[dict[str, Any]] = field(default_factory=list)
     tool_traces: list[dict[str, Any]] = field(default_factory=list)
     incident_log_path: str | None = None
+    incident_jsonl_path: str | None = None
+    notifications: list[dict[str, Any]] = field(default_factory=list)
     summary: str = ""
     error: str | None = None
 
@@ -365,6 +367,8 @@ class AgentOutcome:
             "reports": self.reports,
             "tool_traces": self.tool_traces,
             "incident_log_path": self.incident_log_path,
+            "incident_jsonl_path": self.incident_jsonl_path,
+            "notifications": self.notifications,
             "summary": self.summary,
             "error": self.error,
         }
@@ -762,18 +766,44 @@ class OpsAgentSupervisor:
             if outcome.reports
             else None
         )
-        saved = self._reporter.append_incident_log(
+        severity = (
+            "critical"
+            if ctx.event_type in ("hard_reject", "blocked", "unexpected_error")
+            else "warning"
+        )
+        suggested_actions: list[str] = []
+        for trace in reversed(outcome.tool_traces):
+            if (
+                trace.get("tool") == "escalate_human_issue"
+                and trace.get("status_code") == 200
+            ):
+                args = trace.get("arguments") or {}
+                if args.get("severity") in VALID_SEVERITIES:
+                    severity = str(args["severity"])
+                raw_acts = args.get("suggested_actions")
+                if isinstance(raw_acts, list):
+                    suggested_actions = [
+                        str(a).strip() for a in raw_acts if str(a).strip()
+                    ]
+                break
+
+        logged = self._reporter.append_incident_log(
             event_type=ctx.event_type,
             narrative=narrative,
+            severity=severity,
             stage=ctx.stage,
             error_type=ctx.error_type,
             error_summary=_extract_error_headline(ctx.error_tail),
+            suggested_actions=suggested_actions,
             backend=outcome.backend,
             model=outcome.model,
             used_fallback=outcome.used_fallback,
             report_path=report_path,
+            dispatch_notifications=ctx.escalation_allowed,
         )
-        outcome.incident_log_path = str(saved)
+        outcome.incident_log_path = logged["incident_log_path"]
+        outcome.incident_jsonl_path = logged["incident_jsonl_path"]
+        outcome.notifications.extend(logged["notifications"])
 
     def run(self, context: AgentContext) -> AgentOutcome:
         """Read-Only JSON 컨텍스트로 Stateless AI Supervisor를 1회 실행한다."""

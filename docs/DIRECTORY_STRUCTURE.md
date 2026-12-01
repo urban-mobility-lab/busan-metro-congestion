@@ -66,7 +66,7 @@ busan-metro-congestion/
 │       ├── monitor.py             # 데이터 건강검진(역·시간 결측·0값 폭증) 및 실현 예측 오차 드리프트 진단
 │       ├── agent.py               # Stateless Bounded Tool-Use AI Supervisor (Ollama + Allowlist 4종 + Fail-Safe)
 │       ├── gpu_lock.py            # artifacts/.gpu.lock 상호 배제 락 및 Ollama keep_alive=0 VRAM 언로드
-│       └── reporter.py            # 로컬 Markdown 리포트 영속화 및 GitHub Issue 발행기
+│       └── reporter.py            # Markdown·JSONL 자연어 장애 로그, GitHub Issue 및 사내 Webhook 알림 채널
 │
 ├── skills/                        # 자연어 AUI용 프롬프트 형식 Skill
 │   └── busan-metro/

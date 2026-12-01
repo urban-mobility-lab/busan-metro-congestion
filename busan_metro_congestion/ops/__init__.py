@@ -34,7 +34,12 @@ from busan_metro_congestion.ops.orchestrator import (
     OpsStateStore,
     promote_staged_checkpoints,
 )
-from busan_metro_congestion.ops.reporter import OpsReporter, redact_secrets
+from busan_metro_congestion.ops.reporter import (
+    NotificationChannel,
+    OpsReporter,
+    WebhookNotificationChannel,
+    redact_secrets,
+)
 
 __all__ = [
     "AgentBackend",
@@ -45,6 +50,7 @@ __all__ = [
     "DEFAULT_GPU_LOCK_PATH",
     "GpuLockError",
     "GpuTrainingLock",
+    "NotificationChannel",
     "OPS_ALLOWED_TOOLS",
     "OPS_STATE_BLOCKED",
     "OPS_STATE_DEGRADED",
@@ -55,6 +61,7 @@ __all__ = [
     "OpsOrchestrator",
     "OpsReporter",
     "OpsStateStore",
+    "WebhookNotificationChannel",
     "create_agent_backend",
     "evaluate_inference_health",
     "evaluate_prediction_drift",

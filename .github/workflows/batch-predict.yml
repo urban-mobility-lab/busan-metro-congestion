@@ -66,6 +66,8 @@ jobs:
           OPS_OLLAMA_MODEL: ${{ vars.OPS_OLLAMA_MODEL || 'gemma4:12b' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          OPS_NOTIFY_WEBHOOK_URL: ${{ secrets.OPS_NOTIFY_WEBHOOK_URL }}
+          OPS_NOTIFY_WEBHOOK_TOKEN: ${{ secrets.OPS_NOTIFY_WEBHOOK_TOKEN }}
         run: |
           ARGS="--publish-github --json-summary batch-predict --days ${{ inputs.days || 14 }} --track accurate --tier auto --fail-on-blocked"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
@@ -83,4 +85,5 @@ jobs:
             artifacts/predictions/inference_manifest.json
             artifacts/ops/ops_predict_manifest.json
             artifacts/ops/agent_incident.log
+            artifacts/ops/agent_incidents.jsonl
             artifacts/ops/reports/*.md

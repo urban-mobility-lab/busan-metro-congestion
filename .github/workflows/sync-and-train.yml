@@ -56,6 +56,8 @@ jobs:
           OPS_OLLAMA_MODEL: ${{ vars.OPS_OLLAMA_MODEL || 'gemma4:12b' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          OPS_NOTIFY_WEBHOOK_URL: ${{ secrets.OPS_NOTIFY_WEBHOOK_URL }}
+          OPS_NOTIFY_WEBHOOK_TOKEN: ${{ secrets.OPS_NOTIFY_WEBHOOK_TOKEN }}
         run: |
           ARGS="--publish-github --json-summary sync-and-train --fail-on-blocked"
           if [ "${{ inputs.force_train }}" = "true" ]; then
@@ -82,6 +84,7 @@ jobs:
           path: |
             artifacts/ops/*.json
             artifacts/ops/agent_incident.log
+            artifacts/ops/agent_incidents.jsonl
             artifacts/ops/reports/*.md
             artifacts/baseline/eval_comparison.json
 

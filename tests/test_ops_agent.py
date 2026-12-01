@@ -485,3 +485,101 @@ def test_secret_redaction_and_unexpected_error_natural_language_log(
         "현행 Champion 체크포인트와 예측 산출물을 보존한 채 작업을 중단했습니다"
         in appended_text
     )
+    # 구조화 JSONL 로그 병행 기록 검증 (2건 누적)
+    assert out_fb.incident_jsonl_path is not None
+    jsonl_lines = (
+        Path(out_fb.incident_jsonl_path).read_text(encoding="utf-8").splitlines()
+    )
+    assert len(jsonl_lines) == 2
+    rec1 = json.loads(jsonl_lines[0])
+    rec2 = json.loads(jsonl_lines[1])
+    assert rec1["event_type"] == "unexpected_error"
+    assert rec1["severity"] == "critical"
+    assert rec1["stage"] == "health_and_drift"
+    assert rec1["suggested_actions"] == ["원천 Parquet 재생성", "디스크 무결성 확인"]
+    assert "SUPER_SECRET_PORTAL_12345" not in jsonl_lines[0]
+    assert rec2["stage"] == "gpu_lock"
+    assert rec2["used_fallback"] is True
+
+
+def test_webhook_notification_channel_dispatch_cooldown_and_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from busan_metro_congestion.ops.reporter import WebhookNotificationChannel
+
+    monkeypatch.setenv("OPS_NOTIFY_WEBHOOK_TOKEN", "WEBHOOK_SECRET_99999")
+    sent_requests: list[dict[str, Any]] = []
+
+    def ok_post(
+        url: str, json: dict[str, Any], headers: dict[str, str], timeout: float
+    ) -> MagicMock:
+        sent_requests.append({"url": url, "json": json, "headers": headers})
+        resp = MagicMock(status_code=200)
+        resp.raise_for_status.return_value = None
+        return resp
+
+    # 1) URL 미설정 시 비활성(skipped=True)
+    disabled_ch = WebhookNotificationChannel(webhook_url="", http_post=ok_post)
+    assert disabled_ch.enabled is False
+    skip_res = disabled_ch.notify({"event_type": "unexpected_error"})
+    assert skip_res["skipped"] is True and skip_res["sent"] is False
+    assert sent_requests == []
+
+    # 2) Webhook 활성화 + 커스텀 장애 채널 공존 -> 장애 격리 및 시크릿 마스킹 전송 검증
+    class _BrokenChannel:
+        channel_name = "broken_internal_messenger"
+
+        def notify(self, event: dict[str, Any]) -> dict[str, Any]:
+            raise RuntimeError("internal messenger 500")
+
+    webhook = WebhookNotificationChannel(
+        webhook_url="https://notify.internal.example/hook",
+        bearer_token="WEBHOOK_SECRET_99999",
+        http_post=ok_post,
+    )
+    reporter = OpsReporter(
+        reports_dir=tmp_path / "reports",
+        notification_channels=[webhook, _BrokenChannel()],
+        publish_to_github=False,
+        dry_run=False,
+    )
+    out = OpsAgentSupervisor(backend=None, reporter=reporter).run(
+        AgentContext(
+            event_type="unexpected_error",
+            ops_state="blocked",
+            stage="promotion",
+            error_type="ValueError",
+            escalation_allowed=True,
+            error_tail="ValueError: bad token=WEBHOOK_SECRET_99999",
+        )
+    )
+    assert len(sent_requests) == 1
+    assert sent_requests[0]["url"] == "https://notify.internal.example/hook"
+    assert sent_requests[0]["headers"]["Authorization"] == "Bearer WEBHOOK_SECRET_99999"
+    assert "WEBHOOK_SECRET_99999" not in json.dumps(
+        sent_requests[0]["json"], ensure_ascii=False
+    )
+    assert out.notifications[0]["sent"] is True
+    assert out.notifications[1]["sent"] is False
+    assert "internal messenger 500" in str(out.notifications[1]["error"])
+
+    # 3) 쿨다운 억제(escalation_allowed=False) 시 외부 Webhook 미발송 + JSONL은 정상 누적
+    sent_requests.clear()
+    out_suppressed = OpsAgentSupervisor(backend=None, reporter=reporter).run(
+        AgentContext(
+            event_type="degraded",
+            ops_state="degraded",
+            stage="state_routing",
+            escalation_allowed=False,
+        )
+    )
+    assert sent_requests == []
+    assert out_suppressed.notifications == []
+    assert (
+        len(
+            Path(out_suppressed.incident_jsonl_path)
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        == 2
+    )
