@@ -12,7 +12,8 @@ busan-metro-congestion/
 │   ├── workflows/
 │   │   ├── ci.yml                 # GitHub Actions CI 워크플로우 (uv 기반 린트/포맷 및 pytest 테스트 검증)
 │   │   ├── sync-and-train.yml     # 일일 01:00 KST 수집·드리프트 진단·조건부 GPU 학습 및 승격 워크플로우
-│   │   └── batch-predict.yml      # 일일 05:00 KST 및 승격 직후 2-Tier 배치 추론 워크플로우
+│   │   ├── batch-predict.yml      # 일일 05:00 KST 및 승격 직후 2-Tier 배치 추론 워크플로우
+│   │   └── deploy-webui.yml       # web/ 변경 시 GitHub Pages 배포 (API 공개 주소 WEBUI_API_ORIGIN 주입)
 │   └── pull_request_template.md   # GitHub PR 체크리스트 템플릿
 │
 ├── .dockerignore                  # Docker 이미지 빌드 제외 대상 정의
@@ -60,6 +61,7 @@ busan-metro-congestion/
 │   │   ├── baseline.py            # 활성 체크포인트 station_profiles.parquet 기반 평시 기준값
 │   │   ├── calendar.py            # calendar_master.parquet 기반 운행일 요일 유형·공휴일
 │   │   ├── ops_status.py          # 활성 모델 지표·최근 운영 실행 매니페스트 읽기 전용 요약
+│   │   ├── rate_limit.py          # 자연어 AUI 클라이언트 IP별 요청 제한 (예외 IP/CIDR 지원)
 │   │   ├── stations.py            # station_master.parquet 기반 역 목록
 │   │   ├── schemas.py             # 요청/응답 스키마 (조회 + 자연어 AUI)
 │   │   └── errors.py              # {"code", "message"} 오류 응답 처리
@@ -72,10 +74,11 @@ busan-metro-congestion/
 │       ├── gpu_lock.py            # artifacts/.gpu.lock 상호 배제 락 및 Ollama keep_alive=0 VRAM 언로드
 │       └── reporter.py            # Markdown·JSONL 자연어 장애 로그, GitHub Issue 및 사내 Webhook 알림 채널
 │
-├── web/                           # 발표·운영 공용 WebUI (빌드 없는 정적 파일, API 서버가 /ui로 제공)
+├── web/                           # 발표·운영 공용 WebUI (빌드 없는 정적 파일, API 서버 /ui 및 GitHub Pages 제공)
 │   ├── README.md                  # 실행 가이드 및 화면별 데이터 출처
 │   ├── index.html                 # 운영 콘솔 · Web 대시보드 · 자연어 AUI 3탭 화면
 │   └── assets/
+│       ├── config.js              # API 서버 주소(apiOrigin) 런타임 설정, Pages 배포 시 교체
 │       ├── app.js                 # /api/v1 조회·채팅 연동, 경로 혼잡도 계산, Canvas 차트
 │       └── style.css              # 화면 스타일
 │

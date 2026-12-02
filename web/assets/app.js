@@ -7,6 +7,8 @@
 (function () {
   'use strict';
 
+  const CONFIG = window.BUSAN_METRO_CONFIG || {};
+  const API_ORIGIN = String(CONFIG.apiOrigin || '').replace(/\/+$/, '') || window.location.origin;
   const API_BASE = '/api/v1';
   const WEEKDAY_KO = ['', '월', '화', '수', '목', '금', '토', '일'];
   const SIM_SPEED = 1;
@@ -23,7 +25,7 @@
   }
 
   async function apiFetch(path, { method = 'GET', params, body } = {}) {
-    const url = new URL(API_BASE + path, window.location.origin);
+    const url = new URL(API_ORIGIN + API_BASE + path);
     if (params) {
       Object.entries(params).forEach(([k, v]) => {
         if (Array.isArray(v)) v.forEach(x => url.searchParams.append(k, x));
@@ -1359,6 +1361,7 @@
     MODEL_UPDATING: '정기 모델 학습 중에는 GPU를 학습에 우선 배정합니다. 학습이 끝난 뒤 다시 질문해 주세요.',
     LLM_UNAVAILABLE: '로컬 Ollama 서버(gemma)가 실행 중인지 확인해 주세요.',
     NETWORK_ERROR: 'API 서버(uvicorn)가 실행 중인지 확인해 주세요.',
+    RATE_LIMITED: '시연 서버의 GPU를 여러 사용자가 나눠 쓰고 있어 질문 횟수를 제한합니다.',
   };
 
   async function handleUserQuery(query) {

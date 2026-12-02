@@ -18,6 +18,7 @@
 | 인증 | 없음 (조회 전용 공개 API) |
 | 지원 메서드 | 조회 엔드포인트 `GET` 전용, 자연어 질의응답 `POST /api/v1/chat`, 세션 초기화 `DELETE /api/v1/chat/{session_id}` |
 | WebUI | `GET /`는 `/ui/`로 이동, `/ui/`에서 `web/` 정적 파일 제공 (`web/README.md`) |
+| CORS | `BUSAN_METRO_CORS_ORIGINS`(기본 `https://urban-mobility-lab.github.io`) 출처의 `GET`·`POST`·`DELETE` 허용 (GitHub Pages 배포 화면용) |
 | 문자 인코딩 | `application/json; charset=utf-8` |
 | 시간대 | 모든 날짜·시각은 KST(UTC+09:00) 기준 |
 
@@ -115,6 +116,7 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | 422 | `DATE_OUT_OF_RANGE` | 저장소에 해당 역·날짜의 예측이 없음 (예측 가능 기간 밖) |
 | 422 | `INVALID_DATE_RANGE` | `/calendar`의 `date_to`가 `date_from`보다 앞서거나 기간이 92일 초과 |
 | 503 | `PREDICTION_NOT_READY` | 저장소 파일 부재·빈 저장소·스키마 계약 위반, 처리 중 예기치 못한 오류 |
+| 429 | `RATE_LIMITED` | `POST /chat` 클라이언트 IP별 분당 허용 횟수(`AUI_RATE_LIMIT_PER_MINUTE`, 기본 6) 초과. `Retry-After` 헤더 포함, `AUI_RATE_LIMIT_EXEMPT` IP/CIDR은 제외 |
 | 503 | `MODEL_UPDATING` | GPU 모델 정기 학습 락(`.gpu.lock`) 활성화 중 자연어 질의 수신 |
 | 503 | `LLM_UNAVAILABLE` | 로컬 Ollama 추론 서버 연결 실패·타임아웃·5xx 오류 |
 
@@ -390,7 +392,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 }
 ```
 
-**오류**: `422 INVALID_REQUEST` (빈 질문/형식 오류), `503 MODEL_UPDATING` (정기 학습 중), `503 LLM_UNAVAILABLE` (Ollama 연결 실패·타임아웃)
+**오류**: `422 INVALID_REQUEST` (빈 질문/형식 오류), `429 RATE_LIMITED` (IP별 분당 횟수 초과, LLM 미호출), `503 MODEL_UPDATING` (정기 학습 중), `503 LLM_UNAVAILABLE` (Ollama 연결 실패·타임아웃)
 
 ### 4.9 `DELETE /api/v1/chat/{session_id}`
 

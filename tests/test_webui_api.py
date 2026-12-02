@@ -482,3 +482,190 @@ def test_webui_api_calls_match_registered_routes(tmp_path: Path) -> None:
         if full.endswith("/"):
             full += "{session_id}"
         assert (method or "GET", full) in routes, (method or "GET", full)
+
+
+# ---------------------------------------------------------------------------
+# GitHub Pages 배포 대응: CORS 허용 출처, 자연어 AUI IP별 요청 제한
+# ---------------------------------------------------------------------------
+
+PAGES_ORIGIN = "https://urban-mobility-lab.github.io"
+
+
+class _CountingLlm:
+    model_name = "fake-gemma"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def chat(self, *, messages, tools):
+        self.calls += 1
+        return {"role": "assistant", "content": "테스트 응답"}
+
+
+def _chat_app(tmp_path: Path, *, limit: int | None, llm: _CountingLlm, **kwargs):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    store = tmp_path / "predictions.parquet"
+    shutil.copyfile(SAMPLE_PATH, store)
+    return create_app(
+        predictions_path=store,
+        chat_backend=llm,
+        gpu_lock_path=tmp_path / ".gpu.lock",
+        checkpoint_dir=tmp_path / "checkpoints",
+        metrics_path=tmp_path / "metrics.json",
+        ops_dir=tmp_path / "ops",
+        web_dir=None,
+        chat_rate_limit_per_minute=limit,
+        **kwargs,
+    )
+
+
+def test_rate_limiter_sliding_window_per_key() -> None:
+    from busan_metro_congestion.api.rate_limit import SlidingWindowRateLimiter
+
+    now = [1000.0]
+    limiter = SlidingWindowRateLimiter(limit=2, window_seconds=60, clock=lambda: now[0])
+    assert limiter.acquire("a") is None
+    now[0] += 10
+    assert limiter.acquire("a") is None
+    now[0] += 5
+    assert limiter.acquire("a") == 45  # 첫 요청(1000s)이 창을 벗어나는 1060s까지
+    assert limiter.acquire("b") is None  # 다른 IP는 독립
+    now[0] = 1060.0
+    assert limiter.acquire("a") is None  # 가장 오래된 요청이 만료되면 다시 허용
+    assert limiter.acquire("a") is not None
+
+
+def test_rate_limiter_disabled_and_bounded_tracking() -> None:
+    from busan_metro_congestion.api.rate_limit import SlidingWindowRateLimiter
+
+    unlimited = SlidingWindowRateLimiter(limit=0)
+    assert all(unlimited.acquire("x") is None for _ in range(100))
+
+    now = [0.0]
+    bounded = SlidingWindowRateLimiter(
+        limit=1, window_seconds=60, clock=lambda: now[0], max_tracked_clients=3
+    )
+    for i in range(10):
+        now[0] += 1
+        assert bounded.acquire(f"ip-{i}") is None
+    assert len(bounded._hits) <= 3
+    assert bounded.acquire("ip-9") is not None  # 최근 키의 제한 상태는 유지
+
+
+def test_chat_rate_limited_without_calling_llm(tmp_path: Path) -> None:
+    llm = _CountingLlm()
+    client = TestClient(_chat_app(tmp_path, limit=2, llm=llm))
+
+    for _ in range(2):
+        assert client.post("/api/v1/chat", json={"message": "서면"}).status_code == 200
+    blocked = client.post("/api/v1/chat", json={"message": "서면"})
+
+    _assert_error(blocked, 429, "RATE_LIMITED")
+    assert int(blocked.headers["retry-after"]) >= 1
+    assert llm.calls == 2
+    # 조회 API는 채팅 제한과 무관
+    assert client.get("/api/v1/health").status_code == 200
+
+
+def test_cors_allows_only_configured_origin(tmp_path: Path) -> None:
+    client = TestClient(_chat_app(tmp_path, limit=0, llm=_CountingLlm()))
+    preflight = {
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type",
+    }
+
+    allowed = client.options(
+        "/api/v1/chat", headers={"Origin": PAGES_ORIGIN, **preflight}
+    )
+    assert allowed.status_code == 200
+    assert allowed.headers["access-control-allow-origin"] == PAGES_ORIGIN
+
+    simple = client.get("/api/v1/health", headers={"Origin": PAGES_ORIGIN})
+    assert simple.headers["access-control-allow-origin"] == PAGES_ORIGIN
+
+    other = client.get("/api/v1/health", headers={"Origin": "https://evil.example"})
+    assert "access-control-allow-origin" not in other.headers
+    rejected = client.options(
+        "/api/v1/chat", headers={"Origin": "https://evil.example", **preflight}
+    )
+    assert rejected.status_code == 400
+
+
+def test_cors_and_rate_limit_from_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(
+        "BUSAN_METRO_CORS_ORIGINS", " https://a.example/ , ,https://b.example"
+    )
+    monkeypatch.setenv("AUI_RATE_LIMIT_PER_MINUTE", "1")
+    llm = _CountingLlm()
+    app = _chat_app(tmp_path, limit=None, llm=llm)  # 인자 생략 시 환경 변수 사용
+    client = TestClient(app)
+
+    ok = client.get("/api/v1/health", headers={"Origin": "https://b.example"})
+    assert ok.headers["access-control-allow-origin"] == "https://b.example"
+    old = client.get("/api/v1/health", headers={"Origin": PAGES_ORIGIN})
+    assert "access-control-allow-origin" not in old.headers
+
+    assert client.post("/api/v1/chat", json={"message": "a"}).status_code == 200
+    _assert_error(
+        client.post("/api/v1/chat", json={"message": "a"}), 429, "RATE_LIMITED"
+    )
+
+
+def test_cors_disabled_by_empty_env_and_invalid_rate_limit_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BUSAN_METRO_CORS_ORIGINS", "")
+    client = TestClient(_chat_app(tmp_path / "a", limit=0, llm=_CountingLlm()))
+    response = client.get("/api/v1/health", headers={"Origin": PAGES_ORIGIN})
+    assert "access-control-allow-origin" not in response.headers
+
+    monkeypatch.setenv("AUI_RATE_LIMIT_PER_MINUTE", "many")
+    with pytest.raises(ValueError, match="AUI_RATE_LIMIT_PER_MINUTE"):
+        _chat_app(tmp_path / "b", limit=None, llm=_CountingLlm())
+
+
+def test_rate_limit_exempt_networks() -> None:
+    from busan_metro_congestion.api.rate_limit import (
+        SlidingWindowRateLimiter,
+        parse_exempt_networks,
+    )
+
+    limiter = SlidingWindowRateLimiter(
+        limit=1,
+        exempt_networks=parse_exempt_networks([" 100.101.102.103 ", "", "10.0.0.0/8"]),
+    )
+    for _ in range(5):
+        assert limiter.acquire("100.101.102.103") is None
+        assert limiter.acquire("10.20.30.40") is None
+    assert limiter.acquire("100.101.102.104") is None
+    assert limiter.acquire("100.101.102.104") is not None  # 이웃 IP는 예외 아님
+    assert limiter.acquire("testclient") is None
+    assert limiter.acquire("testclient") is not None  # IP가 아닌 키는 예외 판정 안 함
+
+    with pytest.raises(ValueError, match="booth-pc"):
+        parse_exempt_networks(["booth-pc"])
+
+
+def test_chat_exempt_client_ip_is_unlimited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """발표용 기기(Tailscale IP)는 제한 없이, 같은 서버의 다른 IP는 제한된다."""
+    monkeypatch.setenv("AUI_RATE_LIMIT_EXEMPT", "100.101.102.103")
+    llm = _CountingLlm()
+    app = _chat_app(tmp_path, limit=1, llm=llm)
+    booth = TestClient(app, client=("100.101.102.103", 50000))
+    visitor = TestClient(app, client=("203.0.113.7", 50000))
+
+    for _ in range(5):
+        assert booth.post("/api/v1/chat", json={"message": "서면"}).status_code == 200
+    assert visitor.post("/api/v1/chat", json={"message": "서면"}).status_code == 200
+    _assert_error(
+        visitor.post("/api/v1/chat", json={"message": "서면"}), 429, "RATE_LIMITED"
+    )
+    assert llm.calls == 6
+
+    monkeypatch.setenv("AUI_RATE_LIMIT_EXEMPT", "not-an-ip")
+    with pytest.raises(ValueError, match="not-an-ip"):
+        _chat_app(tmp_path / "bad", limit=1, llm=_CountingLlm())

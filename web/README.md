@@ -1,6 +1,9 @@
 # Busan-MetroFlow WebUI
 
-빌드 없는 정적 WebUI입니다. 예측 조회 API 서버가 `/ui/`에서 함께 제공하므로 별도 웹 서버나 CORS 설정이 필요 없습니다.
+빌드 없는 정적 WebUI입니다. 두 가지 방식으로 제공합니다.
+
+- **로컬·서버 직접 접속**: 예측 조회 API 서버가 `/ui/`에서 함께 제공 (같은 출처, 설정 불필요)
+- **공개 배포**: GitHub Pages(`https://urban-mobility-lab.github.io/busan-metro-congestion/`)가 화면을, GPU 서버의 공개 HTTPS 주소(Tailscale Funnel)가 API·자연어 AUI를 담당
 
 ## 실행
 
@@ -46,3 +49,51 @@ uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
 - 오른쪽 트레이스는 응답의 `tool_calls`(실제로 실행된 읽기 전용 도구 호출)를 그대로 표시합니다.
 - [새 대화]는 `DELETE /api/v1/chat/{session_id}`로 서버 세션 이력을 지웁니다.
 - 예시 질문은 Skill 검증 시나리오(`skills/busan-metro/references/scenarios.md`)에서 골랐습니다. 경로·출발 시각 추천처럼 Skill 도구 범위 밖의 질문은 대시보드에서 확인합니다.
+
+## 공개 배포 (GitHub Pages + Tailscale Funnel)
+
+```text
+사용자 브라우저 ──► urban-mobility-lab.github.io/busan-metro-congestion/   (web/ 정적 파일, GitHub Actions 배포)
+        │
+        └─ API 호출 ─► https://<서버>.ts.net  ──(Tailscale Funnel)──► 127.0.0.1:8000 uvicorn (예측 API + Ollama Gemma)
+```
+
+### 최초 1회 설정
+
+1. 저장소 **Settings → Pages → Build and deployment → Source**를 `GitHub Actions`로 지정합니다.
+2. 저장소 변수에 API 공개 주소를 등록합니다.
+
+   ```bash
+   gh variable set WEBUI_API_ORIGIN --body "https://pc1.tail62e61d.ts.net"
+   ```
+
+3. GPU 서버에서 Funnel이 API 포트를 공개하는지 확인합니다 (`tailscale funnel status` → `/ proxy http://127.0.0.1:8000`).
+
+`web/**`가 `main`에 반영되면 `.github/workflows/deploy-webui.yml`이 `web/assets/config.js`의 `apiOrigin`을 `WEBUI_API_ORIGIN`으로 바꿔 Pages에 배포합니다. 수동 재배포는 Actions 탭의 `Deploy WebUI (GitHub Pages)` → `Run workflow`입니다. API 서버 코드는 Pages로 배포되지 않으므로, API 변경이 `main`에 반영되면 서버에서 `git pull` 후 `systemctl --user restart busan-metro-api`로 재시작합니다.
+
+### API 서버 환경 변수
+
+| 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `BUSAN_METRO_CORS_ORIGINS` | `https://urban-mobility-lab.github.io` | 브라우저 호출을 허용할 출처(쉼표 구분). 빈 값이면 CORS 비활성 |
+| `AUI_RATE_LIMIT_PER_MINUTE` | `6` | `POST /api/v1/chat` 클라이언트 IP별 분당 허용 횟수. `0`이면 제한 없음 |
+| `AUI_RATE_LIMIT_EXEMPT` | (없음) | 제한에서 제외할 IP/CIDR(쉼표 구분). 발표용 기기 지정에 사용 |
+
+초과 시 `429 RATE_LIMITED`와 `Retry-After` 헤더를 돌려주며, 화면은 남은 시간을 안내합니다. 조회 API(대시보드)는 제한하지 않습니다.
+
+### 부스 발표 기간: 발표용 컴퓨터만 무제한
+
+1. 발표용 컴퓨터에 Tailscale을 설치하고 같은 tailnet 계정으로 로그인합니다. tailnet 기기가 `*.ts.net` 주소로 접속하면 서버에는 공인 IP 대신 그 기기의 Tailscale IP(`100.x.y.z`)로 보입니다.
+2. 발표용 컴퓨터의 Tailscale IP를 확인합니다 (`tailscale ip -4`).
+3. 서버의 서비스 설정에 예외를 추가하고 재시작합니다.
+
+   ```bash
+   systemctl --user edit busan-metro-api
+   # [Service]
+   # Environment=AUI_RATE_LIMIT_EXEMPT=100.x.y.z
+   systemctl --user restart busan-metro-api
+   ```
+
+4. 발표 기간이 끝나면 `systemctl --user revert busan-metro-api && systemctl --user restart busan-metro-api`로 예외를 제거합니다.
+
+행사장 Wi-Fi를 함께 쓰는 관람객은 공인 IP로 들어오므로 예외 대상이 아닙니다.
