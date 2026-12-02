@@ -718,9 +718,13 @@
     return { sync: renderTrigger };
   }
 
-  document.addEventListener('click', () => {
+  // iOS Safari는 버튼이 아닌 빈 영역 탭에 click을 보내지 않으므로 pointerdown으로도 바깥 탭을 감지한다.
+  const closeOpenPickers = e => {
+    if (e.target instanceof Element && e.target.closest('.stn-picker')) return;
     document.querySelectorAll('.stn-picker.open').forEach(p => p.classList.remove('open'));
-  });
+  };
+  document.addEventListener('click', closeOpenPickers);
+  document.addEventListener('pointerdown', closeOpenPickers);
 
   // 고해상도 Canvas 막대 차트 (균일 막대 폭·간격, 기준 막대 오버레이, 고정 핀 + 호버 가이드)
   const _canvasState = new WeakMap();
@@ -733,7 +737,9 @@
       container.appendChild(canvas);
       st = { canvas, cfg, hoverIdx: -1 };
       _canvasState.set(container, st);
-      canvas.addEventListener('mousemove', e => {
+      // 포인터 이벤트: 마우스는 이동 시, 터치(iPad 등)는 탭한 위치에 안내선을 표시한다.
+      // 터치 세로 드래그는 페이지 스크롤로 넘기기 위해 touch-action을 막지 않는다.
+      const onPointer = e => {
         const rect = canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const { startX, stepPx, count } = st.geom || {};
@@ -743,9 +749,11 @@
         }
         const idx = Math.max(0, Math.min(count - 1, Math.floor((mx - startX) / stepPx)));
         if (idx !== st.hoverIdx) { st.hoverIdx = idx; drawCanvas(st); }
-      });
-      canvas.addEventListener('mouseleave', () => {
-        if (st.hoverIdx !== -1) { st.hoverIdx = -1; drawCanvas(st); }
+      };
+      canvas.addEventListener('pointermove', e => { if (e.pointerType === 'mouse') onPointer(e); });
+      canvas.addEventListener('pointerdown', onPointer);
+      canvas.addEventListener('pointerleave', e => {
+        if (e.pointerType === 'mouse' && st.hoverIdx !== -1) { st.hoverIdx = -1; drawCanvas(st); }
       });
       new ResizeObserver(() => drawCanvas(st)).observe(container);
     }
