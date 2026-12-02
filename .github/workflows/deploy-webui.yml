@@ -23,12 +23,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Build & Deploy Pages
+  build:
+    name: Build Pages Artifact
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Checkout repository
@@ -66,6 +63,16 @@ jobs:
         with:
           path: web
 
+  # 업로드 직후 같은 job에서 배포하면 아티팩트 목록 조회가 0건으로 실패할 수 있어 job을 분리한다.
+  deploy:
+    name: Deploy Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
