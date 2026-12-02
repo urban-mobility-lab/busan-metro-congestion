@@ -80,7 +80,16 @@ uv run python scripts/run_optuna_2track_ablation.py --feature-path data/features
 uv run python scripts/run_optuna_2track_ablation.py --tables-only
 ```
 
-### 2.5 GPU 배치 환경 실행 (Docker Compose)
+### 2.5 예측 조회 API · WebUI · 자연어 AUI 실행
+배치 추론 저장소(`artifacts/predictions/predictions.parquet`)와 로컬 Ollama(`gemma4:12b`)를 사용합니다.
+
+```bash
+uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
+```
+
+브라우저에서 `http://127.0.0.1:8000/`을 열면 WebUI(`/ui/`)로 이동합니다. 화면 구성과 데이터 출처는 [web/README.md](./web/README.md)를 참고합니다.
+
+### 2.6 GPU 배치 환경 실행 (Docker Compose)
 Docker 환경에서 격리 실행할 때 사용합니다:
 ```bash
 docker compose -f docker/docker-compose.yml up --build
@@ -92,5 +101,6 @@ docker compose -f docker/docker-compose.yml up --build
 
 * [DIRECTORY_STRUCTURE.md](./docs/DIRECTORY_STRUCTURE.md): 디렉터리 구조 및 모듈 매핑 명세
 * [API_SPEC.md](./docs/API_SPEC.md): 사전 추론 예측 결과 조회 REST API 명세
+* [web/README.md](./web/README.md): WebUI 실행 가이드 및 화면별 데이터 출처
 * [CONTRIBUTING.md](./CONTRIBUTING.md): 협업 브랜치 전략, 커밋 컨벤션, PR 규칙
 * [AGENTS.md](./AGENTS.md): AI 에이전트를 위한 개발 가이드라인

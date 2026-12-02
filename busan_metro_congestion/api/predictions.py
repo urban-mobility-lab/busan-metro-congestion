@@ -21,6 +21,9 @@ from busan_metro_congestion.modeling.predict import (
 
 KST = dt.timezone(dt.timedelta(hours=9), "KST")
 
+SERVICE_HOURS = (5, 24)
+CONGESTION_QUANTILES = {"moderate": 0.50, "caution": 0.78, "crowded": 0.92}
+
 
 class PredictionStoreUnavailableError(RuntimeError):
     """저장소 파일 부재, 빈 저장소, 스키마 계약 위반 등으로 조회할 수 없는 상태."""
@@ -41,6 +44,7 @@ class _Snapshot:
     signature: tuple[int, int]
     df: pl.DataFrame
     info: StoreInfo
+    thresholds: dict[str, float]
 
 
 def utc_naive_to_kst(value: dt.datetime) -> dt.datetime:
@@ -79,11 +83,25 @@ class PredictionStore:
                 raise PredictionStoreUnavailableError(
                     f"예측 결과 저장소를 불러올 수 없습니다: {exc}"
                 ) from exc
-            self._snapshot = _Snapshot(signature, df, _summarize(df))
+            self._snapshot = _Snapshot(
+                signature, df, _summarize(df), _congestion_thresholds(df)
+            )
             return self._snapshot
 
     def info(self) -> StoreInfo:
         return self._current().info
+
+    def congestion_thresholds(self) -> dict[str, float]:
+        """저장소 전체 운행 시간대 예측값 분위수로 정한 상대 혼잡 등급 하한."""
+        return dict(self._current().thresholds)
+
+    def query_date(self, date: dt.date) -> pl.DataFrame:
+        """한 운행일의 전 역 행을 `(station_id, target_hour)` 오름차순으로 돌려준다."""
+        return (
+            self._current()
+            .df.filter(pl.col("target_date") == date)
+            .sort(["station_id", "target_hour"])
+        )
 
     def query(self, station_id: int, date: dt.date) -> pl.DataFrame:
         """한 역·운행일의 행을 `target_hour` 오름차순으로 돌려준다. 없으면 0행."""
@@ -106,3 +124,14 @@ def _summarize(df: pl.DataFrame) -> StoreInfo:
         station_count=int(df["station_id"].n_unique()),
         row_count=len(df),
     )
+
+
+def _congestion_thresholds(df: pl.DataFrame) -> dict[str, float]:
+    service = df.filter(pl.col("target_hour").is_between(*SERVICE_HOURS))
+    if service.is_empty():
+        service = df
+    row = service.select(
+        pl.col("predicted_passengers").quantile(q, interpolation="linear").alias(name)
+        for name, q in CONGESTION_QUANTILES.items()
+    ).row(0, named=True)
+    return {name: round(float(value), 1) for name, value in row.items()}
