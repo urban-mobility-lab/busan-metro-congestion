@@ -12,7 +12,8 @@ busan-metro-congestion/
 │   ├── workflows/
 │   │   ├── ci.yml                 # GitHub Actions CI 워크플로우 (uv 기반 린트/포맷 및 pytest 테스트 검증)
 │   │   ├── sync-and-train.yml     # 일일 01:00 KST 수집·드리프트 진단·조건부 GPU 학습 및 승격 워크플로우
-│   │   └── batch-predict.yml      # 일일 05:00 KST 및 승격 직후 2-Tier 배치 추론 워크플로우
+│   │   ├── batch-predict.yml      # 일일 05:00 KST 및 승격 직후 2-Tier 배치 추론 워크플로우
+│   │   └── deploy-webui.yml       # web/ 변경 시 GitHub Pages 배포 (API 공개 주소 WEBUI_API_ORIGIN 주입)
 │   └── pull_request_template.md   # GitHub PR 체크리스트 템플릿
 │
 ├── .dockerignore                  # Docker 이미지 빌드 제외 대상 정의
@@ -53,9 +54,14 @@ busan-metro-congestion/
 │   │
 │   ├── api/                       # 사전 추론 예측 결과 조회 및 자연어 AUI REST API (FastAPI, /api/v1)
 │   │   ├── __init__.py
-│   │   ├── app.py                 # create_app() 앱 팩토리 및 라우트 정의
+│   │   ├── app.py                 # create_app() 앱 팩토리, 라우트 정의 및 WebUI(/ui) 정적 제공
 │   │   ├── aui.py                 # PR #38 Skill 기반 자연어 질의응답(Ollama Stateless + 세션 격리)
-│   │   ├── predictions.py         # predictions.parquet 로드·스키마 검증·조회 (mtime 기반 재로드)
+│   │   ├── predictions.py         # predictions.parquet 로드·스키마 검증·조회·혼잡 등급 경계 (mtime 기반 재로드)
+│   │   ├── network.py             # 운행일 하루 전 역 시간대 예측 일괄 조회 (WebUI 대시보드)
+│   │   ├── baseline.py            # 활성 체크포인트 station_profiles.parquet 기반 평시 기준값
+│   │   ├── calendar.py            # calendar_master.parquet 기반 운행일 요일 유형·공휴일
+│   │   ├── ops_status.py          # 활성 모델 지표·최근 운영 실행 매니페스트 읽기 전용 요약
+│   │   ├── rate_limit.py          # 자연어 AUI 클라이언트 IP별 요청 제한 (예외 IP/CIDR 지원)
 │   │   ├── stations.py            # station_master.parquet 기반 역 목록
 │   │   ├── schemas.py             # 요청/응답 스키마 (조회 + 자연어 AUI)
 │   │   └── errors.py              # {"code", "message"} 오류 응답 처리
@@ -67,6 +73,14 @@ busan-metro-congestion/
 │       ├── agent.py               # Stateless Bounded Tool-Use AI Supervisor (Ollama + Allowlist 4종 + Fail-Safe)
 │       ├── gpu_lock.py            # artifacts/.gpu.lock 상호 배제 락 및 Ollama keep_alive=0 VRAM 언로드
 │       └── reporter.py            # Markdown·JSONL 자연어 장애 로그, GitHub Issue 및 사내 Webhook 알림 채널
+│
+├── web/                           # 발표·운영 공용 WebUI (빌드 없는 정적 파일, API 서버 /ui 및 GitHub Pages 제공)
+│   ├── README.md                  # 실행 가이드 및 화면별 데이터 출처
+│   ├── index.html                 # 운영 콘솔 · Web 대시보드 · 자연어 AUI 3탭 화면
+│   └── assets/
+│       ├── config.js              # API 서버 주소(apiOrigin) 런타임 설정, Pages 배포 시 교체
+│       ├── app.js                 # /api/v1 조회·채팅 연동, 경로 혼잡도 계산, Canvas 차트
+│       └── style.css              # 화면 스타일
 │
 ├── skills/                        # 자연어 AUI용 프롬프트 형식 Skill
 │   └── busan-metro/

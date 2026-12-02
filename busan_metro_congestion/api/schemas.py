@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -95,3 +95,83 @@ class ChatResponse(BaseModel):
 class SessionClearResponse(BaseModel):
     session_id: str = Field(description="초기화 대상 세션 ID")
     cleared: bool = Field(description="기존 세션 존재 및 삭제 여부")
+
+
+DayType = Literal["weekday", "saturday", "sunday_holiday"]
+
+
+class CalendarDay(BaseModel):
+    date: dt.date = Field(description="운행일 (KST)")
+    weekday: int = Field(ge=1, le=7, description="ISO 요일 번호 (월=1 … 일=7)")
+    is_weekend: bool = Field(description="토·일 여부")
+    is_holiday: bool | None = Field(
+        description="법정 공휴일·대체공휴일 여부. 달력 마스터 범위 밖이면 null"
+    )
+    day_type: DayType = Field(
+        description="요일 유형 (weekday=평일, saturday=토요일, sunday_holiday=일·공휴일)"
+    )
+
+
+class CongestionThresholds(BaseModel):
+    moderate: float = Field(description="'보통' 하한 (운행 시간대 예측값 p50)")
+    caution: float = Field(description="'주의' 하한 (운행 시간대 예측값 p78)")
+    crowded: float = Field(description="'혼잡' 하한 (운행 시간대 예측값 p92)")
+
+
+class StationDayPrediction(BaseModel):
+    station_id: int = Field(description="역 번호")
+    station_name: str = Field(description="역 이름")
+    line_num: int = Field(description="호선 번호 (1~4)")
+    predicted_passengers: list[float] = Field(
+        min_length=24,
+        max_length=24,
+        description="시간대 1~24 예측 승객 수 (index 0 = 01~02시, 23 = 익일 00~01시)",
+    )
+    baseline_passengers: list[float] | None = Field(
+        description=(
+            "같은 요일 유형의 학습 기간 평균 승객 수 (시간대 1~24). "
+            "활성 체크포인트 프로파일이 없으면 null"
+        )
+    )
+
+
+class NetworkPredictionResponse(CalendarDay):
+    model_version: str = Field(description="모델 버전")
+    generated_at: dt.datetime = Field(description="배치 생성 시각 (KST)")
+    congestion_thresholds: CongestionThresholds = Field(
+        description="저장소 전체 운행 시간대(05~24시) 예측값 분위수 기반 상대 등급 경계"
+    )
+    stations: list[StationDayPrediction]
+
+
+class OpsModelSummary(BaseModel):
+    model_version: str | None = Field(description="활성 모델 버전")
+    feature_set: str | None = Field(description="학습 피처 세트")
+    primary_tier: str | None = Field(description="주 추론 Tier")
+    trained_at: dt.datetime | None = Field(description="학습 완료 시각")
+    train_date_from: dt.date | None = Field(description="학습 데이터 시작일")
+    train_date_to: dt.date | None = Field(description="학습 데이터 종료일")
+    metrics: dict[str, float] | None = Field(
+        description="주 Tier 정확 트랙 앙상블 검증 지표 (rmse, mae, wape, peak_mae, r2 등)"
+    )
+    promotion_decision: str | None = Field(description="최근 승격 게이트 판정")
+
+
+class OpsRunSummary(BaseModel):
+    workflow: str = Field(description="sync_and_train 또는 batch_predict")
+    status: str | None = Field(description="실행 결과 상태")
+    ops_state: str | None = Field(description="운영 상태 (normal/degraded/blocked)")
+    action: str | None = Field(description="오케스트레이터 조치")
+    promoted: bool | None = Field(description="모델 승격 여부")
+    executed_at: dt.datetime | None = Field(description="실행 시각")
+    agent_summary: str | None = Field(description="AI Supervisor 자연어 보고 요약")
+
+
+class OpsStatusResponse(BaseModel):
+    model: OpsModelSummary | None = Field(
+        description="활성 모델 요약. 산출물이 없으면 null"
+    )
+    training_in_progress: bool = Field(description="GPU 학습 락 활성 여부")
+    last_runs: list[OpsRunSummary] = Field(
+        description="워크플로별 최근 운영 실행 기록 (기록이 없으면 생략)"
+    )

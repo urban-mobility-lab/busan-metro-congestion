@@ -637,6 +637,7 @@ def test_chat_session_isolation_history_integrity_and_clear(
         chat_backend=fake_llm,
         gpu_lock_path=tmp_path / ".gpu.lock",
         now_provider=lambda: FIXED_NOW,
+        chat_rate_limit_per_minute=0,
     )
     client = TestClient(app)
 

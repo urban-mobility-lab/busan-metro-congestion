@@ -1,0 +1,71 @@
+name: Deploy WebUI (GitHub Pages)
+
+# web/ 정적 WebUI를 GitHub Pages(https://<owner>.github.io/<repo>/)로 배포한다.
+# 예측 조회 API·자연어 AUI는 GPU 서버에서 구동하며(Tailscale Funnel 등 공개 HTTPS 주소),
+# 그 주소를 저장소 변수 WEBUI_API_ORIGIN에 두면 배포 시 web/assets/config.js에 주입한다.
+# API 서버는 Pages 출처를 CORS로 허용해야 한다(BUSAN_METRO_CORS_ORIGINS, 기본값 포함).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/deploy-webui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: deploy-webui-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inject API origin into WebUI config
+        env:
+          WEBUI_API_ORIGIN: ${{ vars.WEBUI_API_ORIGIN }}
+        run: |
+          origin="${WEBUI_API_ORIGIN%/}"
+          if ! printf '%s' "$origin" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+            echo "::error::저장소 변수 WEBUI_API_ORIGIN을 https://호스트 형식으로 설정하세요 (현재: '${WEBUI_API_ORIGIN}')"
+            exit 1
+          fi
+          cat > web/assets/config.js <<EOF
+          window.BUSAN_METRO_CONFIG = {
+            apiOrigin: '${origin}',
+          };
+          EOF
+          cat web/assets/config.js
+
+      - name: Check API reachability (warning only)
+        env:
+          WEBUI_API_ORIGIN: ${{ vars.WEBUI_API_ORIGIN }}
+        run: |
+          if ! curl -fsS --max-time 15 "${WEBUI_API_ORIGIN%/}/api/v1/health"; then
+            echo "::warning::API 서버(${WEBUI_API_ORIGIN})에 지금 연결할 수 없습니다. 화면은 배포되지만 서버를 켜야 동작합니다."
+          fi
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload WebUI artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

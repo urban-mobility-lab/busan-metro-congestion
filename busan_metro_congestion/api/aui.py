@@ -658,6 +658,10 @@ class AuiChatService:
         self._now_provider = now_provider or (lambda: dt.datetime.now(KST))
         self._max_tool_rounds = max_tool_rounds
 
+    @property
+    def gpu_lock_path(self) -> Path:
+        return self._gpu_lock_path
+
     def _build_system_prompt(self) -> str:
         now_kst = self._now_provider().astimezone(KST)
         dow = _WEEKDAYS_KO[now_kst.weekday()]

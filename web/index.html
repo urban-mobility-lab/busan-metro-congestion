@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Busan-MetroFlow</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- ==================== TOP BAR ==================== -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">BMF</div>
+      <div>
+        <div class="brand-title">Busan-MetroFlow</div>
+        <div class="brand-sub">AI Agent 자율형 MLOps · 시간대별 이용 예측 대시보드 · 자연어 AUI</div>
+      </div>
+    </div>
+
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="mlops"><span class="tnum">1</span> 자율형 MLOps 콘솔</button>
+      <button class="tab-btn" data-tab="dashboard"><span class="tnum">2</span> Web 대시보드</button>
+      <button class="tab-btn" data-tab="aui"><span class="tnum">3</span> 자연어 AUI</button>
+    </nav>
+
+    <div class="top-status">
+      <span class="live-pill warn" id="service-pill"><span class="live-dot"></span><span id="service-text">예측 API 연결 확인 중</span></span>
+    </div>
+  </header>
+
+  <main class="views">
+
+    <!-- ==================== TAB 1: AUTONOMOUS MLOPS ==================== -->
+    <section class="view active" id="view-mlops">
+      <div class="mlops-kpis">
+        <div class="kpi-card">
+          <div class="k-label"><span>최근 자율 동기화</span><span class="badge slate" id="kpi-sync-badge">-</span></div>
+          <div class="k-val" id="kpi-sync-time">-</div>
+          <div class="k-sub" id="kpi-sync-sub">운영 실행 기록을 불러오는 중입니다</div>
+        </div>
+        <div class="kpi-card">
+          <div class="k-label"><span>다음 예정 동기화</span></div>
+          <div class="k-val" id="kpi-next-sync">-</div>
+          <div class="k-sub">수집·학습 매일 01:00 · 배치 추론 매일 05:00 (KST)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="k-label"><span>운영 모델 버전</span></div>
+          <div class="k-val small" id="kpi-model-ver">-</div>
+          <div class="k-sub" id="kpi-model-sub">-</div>
+        </div>
+        <div class="kpi-card">
+          <div class="k-label"><span>검증 오차 (RMSE)</span></div>
+          <div class="k-val green" id="kpi-rmse">-</div>
+          <div class="k-sub" id="kpi-rmse-sub">-</div>
+        </div>
+      </div>
+
+      <div class="mlops-body">
+        <div class="pipeline-panel">
+          <div class="agent-banner">
+            <div>
+              <h3>AI Agent 자율 운영 오케스트레이터</h3>
+              <p>수동 실행은 시연용 흐름 재현이며 실제 수집·학습·배치 추론은 구동하지 않습니다.</p>
+            </div>
+            <div class="agent-actions">
+              <span class="sim-tag">실제 구동 X</span>
+              <button class="btn btn-primary" id="btn-run-mlops">파이프라인 수동 실행 (시뮬레이션)</button>
+            </div>
+          </div>
+
+          <div class="stage-list">
+            <div class="stage-card s1" id="stage-1">
+              <div class="stage-top">
+                <div class="stage-title-wrap">
+                  <span class="stage-num">01</span>
+                  <div class="stage-title">무인 데이터 수집 및 전처리</div>
+                </div>
+                <span class="badge slate" id="st1-badge">대기</span>
+              </div>
+              <div class="stage-bar"><i id="st1-bar"></i></div>
+              <div class="model-status-grid cols-2">
+                <div class="m-item" id="m-sub"><span class="m-name">시간대별 지하철 승하차 인원</span><span class="m-state" id="ms-sub">대기</span></div>
+                <div class="m-item" id="m-kasi"><span class="m-name">KASI 특일 정보</span><span class="m-state" id="ms-kasi">대기</span></div>
+              </div>
+              <div style="font-size:12px;color:var(--muted);font-weight:600" id="st1-status">대기 중</div>
+            </div>
+
+            <div class="stage-card s2" id="stage-2">
+              <div class="stage-top">
+                <div class="stage-title-wrap">
+                  <span class="stage-num">02</span>
+                  <div class="stage-title">자동 재학습 및 조건부 모델 갱신</div>
+                </div>
+                <span class="badge slate" id="st2-badge">대기</span>
+              </div>
+              <div class="stage-bar"><i id="st2-bar"></i></div>
+              <div class="model-status-grid">
+                <div class="m-item" id="m-lgb"><span class="m-name">LightGBM</span><span class="m-state" id="ms-lgb">대기</span></div>
+                <div class="m-item" id="m-rf"><span class="m-name">RandomForest</span><span class="m-state" id="ms-rf">대기</span></div>
+                <div class="m-item" id="m-lstm"><span class="m-name">Day-Ahead LSTM</span><span class="m-state" id="ms-lstm">대기</span></div>
+                <div class="m-item" id="m-ens"><span class="m-name">앙상블·승격 게이트</span><span class="m-state" id="ms-ens">대기</span></div>
+              </div>
+              <div style="font-size:12px;color:var(--muted);font-weight:600" id="st2-status">대기 중</div>
+            </div>
+
+            <div class="stage-card s3" id="stage-3">
+              <div class="stage-top">
+                <div class="stage-title-wrap">
+                  <span class="stage-num">03</span>
+                  <div class="stage-title">사전 예측 갱신</div>
+                </div>
+                <span class="badge slate" id="st3-badge">대기</span>
+              </div>
+              <div class="stage-bar"><i id="st3-bar"></i></div>
+              <div style="font-size:12px;color:var(--muted);font-weight:600" id="st3-status">대기 중</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="terminal-card">
+          <div class="term-head">
+            <div class="term-dots">
+              <span style="background:#ef4444"></span>
+              <span style="background:#f59e0b"></span>
+              <span style="background:#10b981"></span>
+            </div>
+            <span>autonomous-mlops-agent · busan-metro-prod <span class="sim-tag">SIMULATION · 실제 구동 X</span></span>
+            <span id="term-elapsed" style="font-family:var(--mono);color:#34d399">IDLE</span>
+          </div>
+          <div class="term-body" id="term-body"></div>
+          <div class="agent-thought">
+            <div id="agent-thought-text"><b>AI Agent 상태:</b> 운영 상태를 불러오는 중입니다.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: WEB DASHBOARD ==================== -->
+    <section class="view" id="view-dashboard">
+      <div class="submode-bar">
+        <div class="submode-title">
+          <h2>부산 도시철도 시간대별 이용 예측</h2>
+          <p>부산 도시철도 1~4호선 전 역사의 시간대별 승하차 인원 및 이동 경로 혼잡도를 예측합니다.</p>
+        </div>
+        <div class="submode-switch">
+          <button class="submode-btn active" data-sub="route">이동 경로 혼잡도</button>
+          <button class="submode-btn" data-sub="simple">역사별 조회</button>
+        </div>
+      </div>
+
+      <div class="view-error" id="dashboard-error">
+        <b>예측 데이터를 불러올 수 없습니다</b>
+        <span id="dashboard-error-text">-</span>
+      </div>
+
+      <!-- SUBVIEW A: SIMPLE STATION LOOKUP -->
+      <div class="subview" id="subview-simple">
+        <div class="card simple-filter-card">
+          <div class="ctrl-group">
+            <label class="ctrl-field">호선
+              <select id="s-line">
+                <option value="1" selected>1호선</option>
+                <option value="2">2호선</option>
+                <option value="3">3호선</option>
+                <option value="4">4호선</option>
+              </select>
+            </label>
+            <label class="ctrl-field">역사
+              <select id="s-station"></select>
+            </label>
+            <div class="ctrl-field">날짜
+              <div class="stn-picker date-picker" id="picker-s-date">
+                <input type="hidden" id="s-date" value="">
+                <button type="button" class="stn-trigger"></button>
+                <div class="stn-menu"></div>
+              </div>
+            </div>
+          </div>
+          <div class="preset-chips" id="simple-presets">
+            <button class="preset-chip active" data-line="1" data-sid="119">1호선 서면</button>
+            <button class="preset-chip" data-line="1" data-sid="113">1호선 부산역</button>
+            <button class="preset-chip" data-line="2" data-sid="203">2호선 해운대</button>
+            <button class="preset-chip" data-line="2" data-sid="212">2호선 경성대부경대</button>
+          </div>
+        </div>
+
+        <div class="simple-kpis">
+          <div class="skpi" style="align-items:flex-end;text-align:right">
+            <span class="sk-l">하루 예상 총 승하차</span>
+            <span class="sk-v" id="sk-total-pax">-</span>
+            <span class="sk-s" id="sk-base-total">-</span>
+          </div>
+          <div class="skpi hero">
+            <span class="sk-l">가장 붐비는 피크 시간대</span>
+            <span class="sk-v" id="sk-peak-hour">-</span>
+            <span class="sk-s" id="sk-peak-pax">-</span>
+          </div>
+          <div class="skpi">
+            <span class="sk-l">혼잡 집중 시간대 (상위 3구간)</span>
+            <div class="top3-row" id="sk-top3">-</div>
+            <span class="sk-s" id="sk-top3-sub">해당 시간대 집중 분산 권장</span>
+          </div>
+        </div>
+
+        <div class="card combo-chart-card">
+          <div class="combo-top">
+            <div class="combo-top-title">
+              <span id="simple-title">-</span>
+              <span class="res-toggle" id="res-toggle">
+                <button class="res-btn active" data-res="10">10분 단위</button>
+                <button class="res-btn" data-res="60">1시간 단위</button>
+              </span>
+            </div>
+            <div class="combo-legend">
+              <span class="leg-item"><span class="leg-swatch" style="background:rgba(0,0,0,.17);width:12px;height:12px"></span>평시 기준</span>
+              <span class="leg-item"><span class="leg-swatch" style="background:#38ef9d;width:12px;height:12px"></span>여유</span>
+              <span class="leg-item"><span class="leg-swatch" style="background:#64b5ff;width:12px;height:12px"></span>보통</span>
+              <span class="leg-item"><span class="leg-swatch" style="background:#ffca3a;width:12px;height:12px"></span>주의</span>
+              <span class="leg-item"><span class="leg-swatch" style="background:#ff7070;width:12px;height:12px"></span>혼잡</span>
+            </div>
+          </div>
+          <div class="combo-svg-wrap" id="combo-svg-wrap"></div>
+          <div class="combo-foot">
+            <span>반투명 회색 막대: 평시 기준(학습 기간 동일 요일 유형 평균) · 컬러 막대: 시간대별 예측 인원(명)</span>
+            <span id="simple-latency" style="font-family:var(--mono)">-</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUBVIEW B: ROUTE OFFSET CONGESTION -->
+      <div class="subview active" id="subview-route">
+        <div class="card route-controls">
+          <div class="ctrl-group">
+            <div class="ctrl-field">출발역
+              <div class="stn-picker" id="picker-origin">
+                <input type="hidden" id="sel-origin" value="102">
+                <button type="button" class="stn-trigger" id="trig-origin"></button>
+                <div class="stn-menu" id="menu-origin"></div>
+              </div>
+            </div>
+            <span style="font-weight:900;color:var(--green-700)">→</span>
+            <div class="ctrl-field">도착역
+              <div class="stn-picker" id="picker-dest">
+                <input type="hidden" id="sel-dest" value="119">
+                <button type="button" class="stn-trigger" id="trig-dest"></button>
+                <div class="stn-menu" id="menu-dest"></div>
+              </div>
+            </div>
+            <div class="ctrl-field">날짜
+              <div class="stn-picker date-picker" id="picker-route-date">
+                <input type="hidden" id="sel-date" value="">
+                <button type="button" class="stn-trigger"></button>
+                <div class="stn-menu"></div>
+              </div>
+            </div>
+            <label class="ctrl-field">출발 시각
+              <span class="time-slider-wrap">
+                <input type="range" id="inp-time" min="300" max="1410" step="10" value="430">
+                <span class="time-readout" id="time-readout">07:10</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="preset-chips" id="route-presets">
+            <button class="preset-chip active" data-o="102" data-d="119" data-day="weekday" data-time="07:10">출근길: 하단 → 서면</button>
+            <button class="preset-chip" data-o="206" data-d="227" data-day="weekday" data-time="18:00">퇴근길: 센텀시티 → 사상</button>
+            <button class="preset-chip" data-o="219" data-d="206" data-day="saturday" data-time="18:00">주말: 서면 → 센텀시티</button>
+          </div>
+        </div>
+
+        <div class="route-grid">
+          <div class="card route-panel">
+            <div class="card-header">
+              <div class="card-title">경유 역별 도착 시각 기준 혼잡도</div>
+              <div style="display:flex;gap:5px;align-items:center">
+                <span class="lvl-pill lvl-free">여유</span>
+                <span class="lvl-pill lvl-mod">보통</span>
+                <span class="lvl-pill lvl-caut">주의</span>
+                <span class="lvl-pill lvl-crowd">혼잡</span>
+              </div>
+            </div>
+
+            <div class="route-summary">
+              <div class="r-stat"><div class="rs-l">총 소요 / 경유</div><div class="rs-v" id="rs-duration">-</div></div>
+              <div class="r-stat"><div class="rs-l">출발 → 도착 시각</div><div class="rs-v" id="rs-times">-</div></div>
+              <div class="r-stat"><div class="rs-l">경로 최혼잡 역사</div><div class="rs-v red" id="rs-peak">-</div></div>
+              <div class="r-stat"><div class="rs-l">10분 일찍 출발 시</div><div class="rs-v green" id="rs-alt">-</div></div>
+            </div>
+
+            <div class="offset-banner" id="offset-banner">
+              <span>출발 시각을 기준으로 각 역의 예상 도착 시각에 맞춘 혼잡도를 표시합니다.</span>
+              <div style="display:flex;gap:6px;flex:none">
+                <button class="btn btn-outline btn-sm" id="btn-shift-early">-10분 일찍</button>
+                <button class="btn btn-outline btn-sm" id="btn-shift-late">+10분 늦게</button>
+              </div>
+            </div>
+
+            <div class="route-list" id="route-list"></div>
+          </div>
+
+          <div class="detail-col">
+            <div class="card chart-card">
+              <div class="card-header">
+                <div class="card-title" id="detail-title">역사별 시간대 예측 승하차 인원</div>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <span class="badge green" id="detail-badge">-</span>
+                  <span class="badge slate" id="detail-date-badge">-</span>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+                <div style="font-size:12px;color:var(--muted)" id="detail-sub">
+                  좌측 경로에서 역을 선택하면 해당 역의 05~24시 예측 추이가 표시됩니다.
+                </div>
+                <div class="combo-legend" style="gap:10px;font-size:11.5px">
+                  <span class="leg-item"><span class="leg-swatch" style="background:rgba(0,0,0,.17);width:11px;height:11px"></span>평시 기준</span>
+                  <span class="leg-item"><span class="leg-swatch" style="background:#38ef9d;width:11px;height:11px"></span>여유</span>
+                  <span class="leg-item"><span class="leg-swatch" style="background:#64b5ff;width:11px;height:11px"></span>보통</span>
+                  <span class="leg-item"><span class="leg-swatch" style="background:#ffca3a;width:11px;height:11px"></span>주의</span>
+                  <span class="leg-item"><span class="leg-swatch" style="background:#ff7070;width:11px;height:11px"></span>혼잡</span>
+                </div>
+              </div>
+              <div class="chart-wrap" id="station-chart"></div>
+              <div class="combo-foot" style="margin-top:10px">
+                <span>역간 소요시간은 역 좌표 거리 기반 추정치(환승 4분)입니다</span>
+                <span id="route-latency" style="font-family:var(--mono)">-</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: NATURAL LANGUAGE AUI + SKILL ==================== -->
+    <section class="view" id="view-aui">
+      <div class="aui-grid">
+        <div class="card chat-card">
+          <div class="chat-top">
+            <div>
+              <div style="font-size:15px;font-weight:800">Busan-MetroFlow 자연어 AUI</div>
+              <div class="chat-sub">로컬 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 답변합니다</div>
+            </div>
+            <div class="chat-top-actions">
+              <span class="model-chip"><span class="live-dot"></span><span id="chat-model-name">로컬 Gemma (Ollama)</span></span>
+              <button type="button" class="btn-ghost-dark" id="btn-new-chat">새 대화</button>
+            </div>
+          </div>
+
+          <div class="chat-messages" id="chat-messages"></div>
+
+          <div class="chat-presets" id="chat-presets">
+            <button class="q-chip" data-q="내일 서면 1호선 출근 시간 이용객 알려줘">내일 서면 1호선 출근 시간 이용객</button>
+            <button class="q-chip" data-q="내일 오후 6시에 해운대역이랑 연산역 3호선 중 어디가 더 붐벼?">내일 18시 해운대 vs 연산(3호선)</button>
+            <button class="q-chip" data-q="내일 해운대역 언제 가면 한산해?">내일 해운대역 한산한 시간</button>
+          </div>
+
+          <form class="chat-input-bar" id="chat-form">
+            <input type="text" id="chat-input" maxlength="1000" placeholder="역사·날짜·시간대를 자연어로 입력하세요 (예: 이번 주 토요일 부산역 오후 3시 몇 명?)" autocomplete="off">
+            <button type="submit" class="btn btn-primary" id="chat-submit">전송</button>
+          </form>
+        </div>
+
+        <div class="skill-col">
+          <div class="skill-arch">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <b style="font-size:14.5px">프롬프트 Skill 착탈 아키텍처</b>
+            </div>
+            <div class="skill-plug">
+              <span>skills/busan-metro/SKILL.md</span>
+            </div>
+            <div class="llm-cards">
+              <div class="llm-mini active"><b>로컬 LLM (Ollama)</b><span id="llm-card-model">Gemma</span></div>
+              <div class="llm-mini active"><b>허용 도구</b>읽기 전용 4종</div>
+            </div>
+          </div>
+
+          <div class="card trace-card">
+            <div class="card-header" style="margin-bottom:4px">
+              <div class="card-title">Skill 실행 트레이스</div>
+              <span class="badge slate" id="trace-elapsed">-</span>
+            </div>
+
+            <div class="trace-step" id="tr-1">
+              <div class="trace-step-h"><span>1. Skill 규칙 적용 · 역 이름 해석</span><span class="badge slate" id="tr1-st">대기</span></div>
+              <div class="trace-code" id="tr1-code">SKILL.md 규칙에 따라 역 이름·별칭을 search_stations 도구로 해석합니다.</div>
+            </div>
+
+            <div class="trace-step" id="tr-2">
+              <div class="trace-step-h"><span>2. 사전 예측 API 조회</span><span class="badge slate" id="tr2-st">대기</span></div>
+              <div class="trace-code" id="tr2-code">GET /api/v1/predictions</div>
+            </div>
+
+            <div class="trace-step" id="tr-3">
+              <div class="trace-step-h"><span>3. 예측 결과 기반 응답 생성</span><span class="badge slate" id="tr3-st">대기</span></div>
+              <div class="trace-code" id="tr3-code">조회된 예측 인원을 자연어 안내문으로 변환합니다.</div>
+            </div>
+
+            <div class="trace-note">트레이스는 POST /api/v1/chat 응답의 tool_calls(실제 실행된 읽기 전용 도구 호출 기록)로 채워집니다.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<script src="./assets/config.js"></script>
+<script src="./assets/app.js"></script>
+</body>
+</html>

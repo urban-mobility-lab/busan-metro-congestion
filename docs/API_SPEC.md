@@ -17,6 +17,8 @@
 | 대화형 문서 | `GET /docs` (Swagger UI), `GET /openapi.json` |
 | 인증 | 없음 (조회 전용 공개 API) |
 | 지원 메서드 | 조회 엔드포인트 `GET` 전용, 자연어 질의응답 `POST /api/v1/chat`, 세션 초기화 `DELETE /api/v1/chat/{session_id}` |
+| WebUI | `GET /`는 `/ui/`로 이동, `/ui/`에서 `web/` 정적 파일 제공 (`web/README.md`) |
+| CORS | `BUSAN_METRO_CORS_ORIGINS`(기본 `https://urban-mobility-lab.github.io`) 출처의 `GET`·`POST`·`DELETE` 허용 (GitHub Pages 배포 화면용) |
 | 문자 인코딩 | `application/json; charset=utf-8` |
 | 시간대 | 모든 날짜·시각은 KST(UTC+09:00) 기준 |
 
@@ -24,9 +26,13 @@
 
 | 파일 | 역할 |
 | --- | --- |
-| `api/app.py` | `create_app()` 앱 팩토리, `/api/v1` 라우트 정의 |
+| `api/app.py` | `create_app()` 앱 팩토리, `/api/v1` 라우트 정의, WebUI(`/ui`) 정적 제공 |
 | `api/aui.py` | `skills/busan-metro/SKILL.md` 기반 자연어 AUI 서비스 (Ollama Stateless `/api/chat`, 읽기 전용 4종 도구, 세션 격리) |
-| `api/predictions.py` | 예측 결과 저장소(Parquet) 로드·스키마 검증·조회 |
+| `api/predictions.py` | 예측 결과 저장소(Parquet) 로드·스키마 검증·조회, 혼잡 등급 경계 산출 |
+| `api/network.py` | 운행일 하루 전 역 시간대 예측 일괄 조회 |
+| `api/baseline.py` | 활성 체크포인트 `station_profiles.parquet` 기반 평시 기준값 |
+| `api/calendar.py` | `data/reference/calendar_master.parquet` 기반 요일 유형·공휴일 |
+| `api/ops_status.py` | 활성 모델 지표·최근 운영 실행 매니페스트 읽기 전용 요약 |
 | `api/stations.py` | `data/reference/station_master.parquet` 기반 역 목록 |
 | `api/schemas.py` | 요청/응답 Pydantic 스키마 |
 | `api/errors.py` | `{"code", "message"}` 형식 오류 응답 통일 |
@@ -108,7 +114,9 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | 422 | `INVALID_HOUR` | `hour`가 1~24 범위 밖 |
 | 422 | `INVALID_LINE` | `line_num`이 1~4 범위 밖 |
 | 422 | `DATE_OUT_OF_RANGE` | 저장소에 해당 역·날짜의 예측이 없음 (예측 가능 기간 밖) |
+| 422 | `INVALID_DATE_RANGE` | `/calendar`의 `date_to`가 `date_from`보다 앞서거나 기간이 92일 초과 |
 | 503 | `PREDICTION_NOT_READY` | 저장소 파일 부재·빈 저장소·스키마 계약 위반, 처리 중 예기치 못한 오류 |
+| 429 | `RATE_LIMITED` | `POST /chat` 클라이언트 IP별 분당 허용 횟수(`AUI_RATE_LIMIT_PER_MINUTE`, 기본 6) 초과. `Retry-After` 헤더 포함, `AUI_RATE_LIMIT_EXEMPT` IP/CIDR은 제외 |
 | 503 | `MODEL_UPDATING` | GPU 모델 정기 학습 락(`.gpu.lock`) 활성화 중 자연어 질의 수신 |
 | 503 | `LLM_UNAVAILABLE` | 로컬 Ollama 추론 서버 연결 실패·타임아웃·5xx 오류 |
 
@@ -124,6 +132,9 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | GET | `/api/v1/stations` | 역 목록 (노선 필터) |
 | GET | `/api/v1/model-info` | 저장소 메타데이터 (모델 버전, 예측 가능 기간) |
 | GET | `/api/v1/predictions` | 역·날짜·시간대별 예측 승객 수 |
+| GET | `/api/v1/predictions/network` | 운행일 하루 전 역 시간대별 예측 + 평시 기준 + 혼잡 등급 경계 (WebUI) |
+| GET | `/api/v1/calendar` | 운행일 요일 유형·공휴일 (WebUI 날짜 선택) |
+| GET | `/api/v1/ops/status` | 활성 모델 지표·최근 운영 실행 요약 (WebUI 운영 콘솔) |
 | POST | `/api/v1/chat` | 자연어 질의응답 (로컬 LLM + 읽기 전용 예측 도구) |
 | DELETE | `/api/v1/chat/{session_id}` | 자연어 대화 세션 이력 초기화 |
 
@@ -278,7 +289,78 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | `date=2027-01-01` | `422 DATE_OUT_OF_RANGE` — `"2027-01-01은(는) 예측 가능 기간(2026-12-01 ~ 2026-12-05)을 벗어났습니다."` |
 | 저장소 부재·빈 저장소 | `503 PREDICTION_NOT_READY` — `"예측 모델이 준비되지 않았습니다. 잠시 후 다시 시도해 주세요."` |
 
-### 4.5 `POST /api/v1/chat`
+### 4.5 `GET /api/v1/predictions/network`
+
+한 운행일의 저장소 전 역 시간대 1~24 예측을 한 번에 반환합니다. WebUI 대시보드가 역사별 조회와 경로 혼잡도 계산에 사용합니다.
+
+**Query Parameters**: `date` (string `YYYY-MM-DD`, 필수)
+
+**응답 200** — `NetworkPredictionResponse`
+
+```json
+{
+  "date": "2026-12-25",
+  "weekday": 5,
+  "is_weekend": false,
+  "is_holiday": true,
+  "day_type": "sunday_holiday",
+  "model_version": "0.2.0-gapsafe77-20261201T075143Z",
+  "generated_at": "2026-12-01T16:54:34+09:00",
+  "congestion_thresholds": {"moderate": 507.2, "caution": 1105.1, "crowded": 2048.1},
+  "stations": [
+    {
+      "station_id": 95,
+      "station_name": "다대포해수욕장",
+      "line_num": 1,
+      "predicted_passengers": [3.3, 1.6, "… 24개"],
+      "baseline_passengers": [8.3, 8.0, "… 24개"]
+    }
+  ]
+}
+```
+
+| 필드 | 설명 |
+| --- | --- |
+| `weekday`, `is_weekend`, `is_holiday`, `day_type` | `CalendarDay`와 동일 (4.6 참고) |
+| `congestion_thresholds` | 저장소 전체 운행 시간대(05~24시) 예측값 p50·p78·p92. WebUI의 여유/보통/주의/혼잡 **상대 등급** 경계이며 혼잡률이 아닙니다 |
+| `stations[].predicted_passengers` | 시간대 1~24 예측 승객 수 (index 0 = 01~02시, 23 = 익일 00~01시, 소수 첫째 자리) |
+| `stations[].baseline_passengers` | 활성 체크포인트 `station_profiles.parquet`의 같은 `day_type` 학습 기간 평균. 프로파일 부재·손상·해당 역 누락 시 `null` |
+
+**처리 규칙**: 해당 날짜 행이 없으면 `422 DATE_OUT_OF_RANGE`, 어떤 역이든 24개 시간대가 모두 있지 않으면 `503 PREDICTION_NOT_READY`입니다. 기준값 프로파일 문제는 오류로 만들지 않습니다.
+
+### 4.6 `GET /api/v1/calendar`
+
+`data/reference/calendar_master.parquet`의 운행일 정보를 반환합니다. 달력 마스터 범위 밖 날짜는 생략합니다.
+
+**Query Parameters**: `date_from`, `date_to` (string `YYYY-MM-DD`, 필수, 양 끝 포함, 최대 92일)
+
+**응답 200** — `CalendarDay[]`
+
+```json
+[{"date": "2026-12-25", "weekday": 5, "is_weekend": false, "is_holiday": true, "day_type": "sunday_holiday"}]
+```
+
+| 필드 | 설명 |
+| --- | --- |
+| `weekday` | ISO 요일 번호 (월=1 … 일=7) |
+| `is_holiday` | 법정 공휴일·대체공휴일 여부 (`/predictions/network`에서 달력 마스터 범위 밖이면 `null`) |
+| `day_type` | `weekday`(평일) / `saturday`(토) / `sunday_holiday`(일·공휴일). 학습 프로파일과 같은 `gap_safe.add_day_type()` 규칙 |
+
+**오류**: `422 INVALID_DATE_RANGE`, `422 INVALID_REQUEST`
+
+### 4.7 `GET /api/v1/ops/status`
+
+운영 산출물을 읽어 WebUI 운영 콘솔 KPI를 반환합니다. 파일이 없거나 손상된 항목은 `null` 또는 생략하며 오류로 만들지 않습니다.
+
+| 필드 | 출처 |
+| --- | --- |
+| `model.model_version`, `feature_set`, `primary_tier`, `trained_at`, `train_date_from/to` | 활성 체크포인트 `model_manifest.json` (없으면 `metrics.json`) |
+| `model.metrics` | `artifacts/baseline/metrics.json`의 주 Tier `accurate_track_ensemble` (`rmse`, `mae`, `wape`, `peak_mae`, `r2`, `pearson_r`) |
+| `model.promotion_decision` | `metrics.json`의 `promotion_gate.decision` |
+| `training_in_progress` | GPU 학습 락(`.gpu.lock`) 존재 여부 |
+| `last_runs[]` | `artifacts/ops/ops_run_manifest.json`(sync_and_train), `ops_predict_manifest.json`(batch_predict)의 `workflow`, `status`, `ops_state`, `action`, `promoted`, `executed_at`, `agent.summary` |
+
+### 4.8 `POST /api/v1/chat`
 
 `skills/busan-metro/SKILL.md` 규칙과 읽기 전용 예측 조회 도구 4종(`get_model_info`, `search_stations`, `list_stations`, `get_predictions`)을 연결해 로컬 LLM(Ollama) 기반 자연어 질의응답을 수행합니다.
 
@@ -310,9 +392,9 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 }
 ```
 
-**오류**: `422 INVALID_REQUEST` (빈 질문/형식 오류), `503 MODEL_UPDATING` (정기 학습 중), `503 LLM_UNAVAILABLE` (Ollama 연결 실패·타임아웃)
+**오류**: `422 INVALID_REQUEST` (빈 질문/형식 오류), `429 RATE_LIMITED` (IP별 분당 횟수 초과, LLM 미호출), `503 MODEL_UPDATING` (정기 학습 중), `503 LLM_UNAVAILABLE` (Ollama 연결 실패·타임아웃)
 
-### 4.6 `DELETE /api/v1/chat/{session_id}`
+### 4.9 `DELETE /api/v1/chat/{session_id}`
 
 지정한 `session_id`의 멀티턴 대화 이력을 즉시 삭제합니다.
 
@@ -327,7 +409,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 
 ---
 
-## 5. 테스트 범위 (`tests/test_api.py`, `tests/test_aui_chat.py`)
+## 5. 테스트 범위 (`tests/test_api.py`, `tests/test_aui_chat.py`, `tests/test_webui_api.py`)
 
 모든 테스트는 `data/samples/predictions/predictions_sample.parquet`와 `data/reference/station_master.parquet`만 사용하며 FastAPI `TestClient`로 오프라인 실행합니다.
 
@@ -338,3 +420,4 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | 경계 조건 | 미존재 역(`404`), 저장소 기간 밖 날짜(`422`), `hour` 0·25(`422`), `line_num` 5(`422`), 필수 파라미터 누락·형식 오류(`422`) |
 | 실패 경로 | 저장소 파일 부재·0행·컬럼 불일치(`503`), 실패 후 파일 생성 시 정상 복구, 파일 교체 시 재로드 |
 | 공통 | 미정의 경로 `404`, `POST` `405`, 모든 오류 본문이 `{"code", "message"}` |
+| WebUI 연동 | 노선망 예측 24시간 정합성, 운행 외 시간대가 등급 경계에 무영향, 요일 유형별 기준값·활성 포인터·손상 프로파일 `null`, 공휴일 판정, 달력 기간 검증, 운영 산출물 유무·손상, `/ui` 정적 제공과 `app.js` 호출 경로-라우트 일치 |
