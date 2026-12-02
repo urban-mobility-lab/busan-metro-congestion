@@ -597,3 +597,48 @@ html, body {
 .md-table th { color: #6ee7b7; font-weight: 800; }
 .trace-list { display: flex; flex-direction: column; gap: 4px; }
 .trace-note { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+
+/* =========================================================
+   태블릿(iPadOS Safari 등 터치 기기)·작은 화면: 한 화면 고정 대신 페이지 세로 스크롤
+   - iPadOS Safari는 데스크톱 UA를 쓰고 iPad Pro 가로 폭이 1366px이므로 터치 포인터로도 판별
+   - iOS Safari의 100vh는 툴바 영역을 포함하므로 dvh 사용
+   ========================================================= */
+@media (any-pointer: coarse), (max-width: 1279px), (max-height: 799px) {
+  html, body { height: auto; min-height: 100%; overflow: visible; overflow-x: hidden; }
+  body { -webkit-text-size-adjust: 100%; }
+  .app { height: auto; min-height: 100vh; min-height: 100dvh; width: 100%; }
+
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    height: auto; min-height: 60px; flex-wrap: wrap; gap: 8px 14px; padding: 8px 16px;
+  }
+  .views { flex: none; position: static; overflow: visible; }
+  .view { position: static; inset: auto; overflow: visible; padding: 14px 16px 28px; }
+  .view.active { display: flex; }
+
+  /* 고정 높이 분배(flex:1, min-height:0) 해제 → 내용 높이만큼 늘어나고 페이지가 스크롤 */
+  .mlops-body, .route-grid, .aui-grid, .subview, .route-panel, .detail-col,
+  .chart-card, .combo-chart-card, .pipeline-panel, .skill-col { flex: none; min-height: auto; }
+  .terminal-card { min-height: 420px; }
+  .term-body { max-height: 52vh; }
+  .route-list { flex: none; overflow: visible; padding-right: 0; }
+  .combo-svg-wrap { flex: none; height: 340px; }
+  .chart-wrap { flex: none; height: 300px; }
+  .chat-card { height: 72vh; height: 72dvh; min-height: 460px; }
+  .trace-card { flex: none; overflow: visible; }
+  .stn-menu-list { -webkit-overflow-scrolling: touch; }
+}
+
+/* 태블릿 세로·좁은 화면: 2단 그리드를 1단으로 */
+@media (max-width: 1099px) {
+  .mlops-kpis { grid-template-columns: repeat(2, 1fr); }
+  .mlops-body, .route-grid, .aui-grid { grid-template-columns: 1fr; }
+  .simple-kpis { grid-template-columns: 1fr; }
+  .route-summary { grid-template-columns: repeat(2, 1fr); }
+  .submode-bar, .agent-banner { flex-wrap: wrap; }
+  .model-status-grid { grid-template-columns: repeat(2, 1fr); }
+  .route-stop { grid-template-columns: 54px 22px 1fr 70px 58px; }
+  .route-stop .mini-bar-wrap { display: none; }
+  .combo-top { flex-wrap: wrap; }
+  .tabs { order: 3; width: 100%; justify-content: center; }
+}
