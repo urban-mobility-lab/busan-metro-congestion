@@ -50,6 +50,7 @@ from busan_metro_congestion.api.schemas import (
     ChatResponse,
     ErrorResponse,
     HealthResponse,
+    MinutePredictionResponse,
     ModelInfo,
     NetworkPredictionResponse,
     OpsStatusResponse,
@@ -61,6 +62,7 @@ from busan_metro_congestion.api.stations import STATION_MASTER_PATH, StationRepo
 from busan_metro_congestion.api.tools import (
     ToolRegistry,
     build_prediction_tools,
+    query_minute_predictions,
     query_station_predictions,
 )
 from busan_metro_congestion.config import PROJECT_ROOT
@@ -225,6 +227,35 @@ def create_app(
             station_id=station_id,
             date=date,
             hour=hour,
+            far_date_notice_days=notice_days,
+        )
+
+    @router.get(
+        "/predictions/minutely",
+        response_model=MinutePredictionResponse,
+        responses=_responses(404, 422, 503),
+    )
+    def minute_predictions(
+        station_id: Annotated[int, Query(description="역 번호")],
+        date: Annotated[dt.date, Query(description="조회 운행일 (YYYY-MM-DD, KST)")],
+        time: Annotated[
+            list[str] | None,
+            Query(
+                description="시각 HH:MM (05:00~24:00), 반복 가능. 있으면 step_minutes 무시"
+            ),
+        ] = None,
+        step_minutes: Annotated[
+            int | None,
+            Query(description="time이 없을 때 슬롯 간격(분): 5, 10, 15, 30. 기본 10"),
+        ] = None,
+    ) -> MinutePredictionResponse:
+        return query_minute_predictions(
+            stations=stations,
+            store=store,
+            station_id=station_id,
+            date=date,
+            times=time,
+            step_minutes=step_minutes,
             far_date_notice_days=notice_days,
         )
 

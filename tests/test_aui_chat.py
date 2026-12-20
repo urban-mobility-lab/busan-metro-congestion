@@ -44,6 +44,7 @@ PREDICTION_TOOLS = {
     "search_stations",
     "list_stations",
     "get_predictions",
+    "get_predictions_by_minute",
     "get_calendar",
 }
 FIXED_NOW = dt.datetime(2026, 11, 30, 19, 0, 0, tzinfo=KST)

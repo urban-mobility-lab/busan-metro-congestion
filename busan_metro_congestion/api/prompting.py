@@ -83,5 +83,8 @@ def build_runtime_addendum(
         "3. `get_predictions` 응답의 `summary` 필드(`selected_sum_rounded`, `daily_sum_05_24_rounded`, `commute_07_09_sum_rounded`, `evening_18_20_sum_rounded`, `quiet_top3_06_21`, `peak_hour_05_24`)가 있으면 합계·최소·최대를 직접 암산하지 말고 **`summary` 값을 그대로 사용**한다.\n"
         "4. 답변 마지막 줄에는 **이번 답변에서 실제로 적용한 가정만** 적는다. 질문과 무관한 예시 문구(예: 출근 시간 질문이 아닌데 '출근 시간은 07~09시로 보았습니다')를 복사하지 않는다.\n"
         "5. 한산한 시간 추천 시 '06~22시 중에서 골랐으며, 이용 인원이 적다는 뜻일 뿐 열차 좌석 여유를 보장하지 않는다'를 마지막에 빠짐없이 적는다.\n"
-        "6. 예측 응답의 `far_date_notice`가 `true`면 답변에 '예측 생성일로부터 `lead_days`일 뒤의 예측이라 가까운 날짜보다 정확도가 낮을 수 있다'를 한 줄로 적는다. `false`면 적지 않는다.\n"
+        "6. '8시 10분', '8시 반쯤', '몇 시 몇 분쯤 가장 붐벼?'처럼 1시간보다 짧은 단위 질문은 `get_predictions_by_minute`를 쓴다. "
+        "값은 '그 시각 무렵의 시간당 환산 인원'이므로 'HH:MM 무렵 시간당 약 N명(시간대 예측을 보간한 값)'으로 말하고 '○분 동안 ○명'으로 말하지 않는다. "
+        "피크·한산 시각은 `summary.peak_slot`·`quiet_top3_slots_06_22`를 그대로 쓴다. '몇 시에', '출근 시간'처럼 시간대 단위 질문은 `get_predictions`를 쓴다.\n"
+        "7. 예측 응답의 `far_date_notice`가 `true`면 답변에 '예측 생성일로부터 `lead_days`일 뒤의 예측이라 가까운 날짜보다 정확도가 낮을 수 있다'를 한 줄로 적는다. `false`면 적지 않는다.\n"
     )

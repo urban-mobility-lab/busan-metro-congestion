@@ -20,6 +20,14 @@ from busan_metro_congestion.api.calendar import (
     validate_calendar_span,
 )
 from busan_metro_congestion.api.errors import ApiError
+from busan_metro_congestion.api.interpolation import (
+    SERVICE_END_MINUTES,
+    SERVICE_START_MINUTES,
+    eval_pchip_at_minutes,
+    is_knot,
+    normalize_series,
+    source_hours,
+)
 from busan_metro_congestion.api.predictions import (
     DEFAULT_FAR_DATE_NOTICE_DAYS,
     KST,
@@ -32,6 +40,10 @@ from busan_metro_congestion.api.predictions import (
 from busan_metro_congestion.api.prompting import WEEKDAYS_KO
 from busan_metro_congestion.api.schemas import (
     HourlyPrediction,
+    MinutePredictionResponse,
+    MinuteSlot,
+    MinuteSlotValue,
+    MinuteSummary,
     ModelInfo,
     PredictionResponse,
     Station,
@@ -41,6 +53,10 @@ from busan_metro_congestion.api.stations import StationRepository
 ALL_HOURS = list(range(1, 25))
 VALID_LINE_NUMS = range(1, 5)
 _LINE_SUFFIX_RE = re.compile(r"\s*\(?\s*([1-4])\s*호선\s*\)?\s*")
+_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+ALLOWED_STEP_MINUTES = (5, 10, 15, 30)
+DEFAULT_STEP_MINUTES = 10
+QUIET_WINDOW_MINUTES = (360, 1320)
 
 # skills/busan-metro/SKILL.md §3 공식 별칭 및 모호 지명 매핑
 STATION_ALIASES: dict[str, str] = {
@@ -475,6 +491,126 @@ def _to_json(model: Any) -> Any:
     return json.loads(model.model_dump_json())
 
 
+def _invalid_time(message: str) -> ApiError:
+    return ApiError(422, "INVALID_TIME", message)
+
+
+def parse_minute_times(values: Sequence[str]) -> list[int]:
+    """`HH:MM` 목록을 운행일 0시 기준 분으로 바꾼다. 05:00~24:00 밖이면 `INVALID_TIME`."""
+    minutes: set[int] = set()
+    for raw in values:
+        match = _TIME_RE.match(str(raw).strip())
+        if match is None or int(match.group(2)) >= 60:
+            raise _invalid_time(
+                f"시각은 HH:MM 형식이어야 합니다(예: 08:10). 받은 값: {raw!r}"
+            )
+        total = int(match.group(1)) * 60 + int(match.group(2))
+        if not SERVICE_START_MINUTES <= total <= SERVICE_END_MINUTES:
+            raise _invalid_time(
+                f"분 단위 조회는 05:00부터 24:00 사이만 가능합니다. 받은 값: {raw!r}"
+            )
+        minutes.add(total)
+    return sorted(minutes)
+
+
+def _validate_step(step_minutes: int) -> int:
+    if step_minutes not in ALLOWED_STEP_MINUTES:
+        allowed = ", ".join(str(s) for s in ALLOWED_STEP_MINUTES)
+        raise _invalid_time(
+            f"step_minutes는 {allowed} 중 하나여야 합니다. 받은 값: {step_minutes}"
+        )
+    return step_minutes
+
+
+def _format_minutes(total: int) -> str:
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def query_minute_predictions(
+    *,
+    stations: StationRepository,
+    store: PredictionStore,
+    station_id: int,
+    date: dt.date,
+    times: Sequence[str] | None = None,
+    step_minutes: int | None = None,
+    far_date_notice_days: int = DEFAULT_FAR_DATE_NOTICE_DAYS,
+) -> MinutePredictionResponse:
+    """`/api/v1/predictions/minutely`와 `get_predictions_by_minute` 도구의 공용 조회 로직.
+
+    `times`가 있으면 그 시각만, 없거나 비어 있으면 05:00~24:00을 `step_minutes`(기본 10분)
+    간격으로 보간한다. `times`가 있으면 `step_minutes`는 쓰지 않는다.
+    """
+    if times:
+        minutes = parse_minute_times(times)
+        step = None
+    else:
+        step = _validate_step(
+            DEFAULT_STEP_MINUTES if step_minutes is None else step_minutes
+        )
+        minutes = list(range(SERVICE_START_MINUTES, SERVICE_END_MINUTES + 1, step))
+
+    hourly = query_station_predictions(
+        stations=stations,
+        store=store,
+        station_id=station_id,
+        date=date,
+        far_date_notice_days=far_date_notice_days,
+    )
+    series = normalize_series([p.predicted_passengers for p in hourly.predictions])
+    day_start = dt.datetime.combine(date, dt.time(), tzinfo=KST)
+    slots = [
+        MinuteSlot(
+            time=_format_minutes(m),
+            target_datetime=day_start + dt.timedelta(minutes=m),
+            value=eval_pchip_at_minutes(series, m),
+            is_interpolated=not is_knot(m),
+            source_hours=source_hours(m),
+        )
+        for m in minutes
+    ]
+
+    peak = slots[0]
+    for slot in slots[1:]:
+        if slot.value > peak.value:
+            peak = slot
+    quiet: list[MinuteSlotValue] | None = None
+    if step is not None:
+        lo, hi = QUIET_WINDOW_MINUTES
+        window = [(s, m) for s, m in zip(slots, minutes) if lo <= m < hi]
+        quiet = [
+            MinuteSlotValue(time=s.time, value=s.value)
+            for s, _ in sorted(window, key=lambda item: (item[0].value, item[1]))[:3]
+        ]
+
+    return MinutePredictionResponse(
+        **hourly.model_dump(
+            include={
+                "station_id",
+                "station_name",
+                "line_num",
+                "lat",
+                "lng",
+                "date",
+                "model_version",
+                "generated_at",
+                "lead_days",
+                "far_date_notice",
+            }
+        ),
+        method="pchip",
+        anchor="hour_center",
+        basis="hourly_rate",
+        step_minutes=step,
+        slots=slots,
+        summary=MinuteSummary(
+            count=len(slots),
+            peak_slot=MinuteSlotValue(time=peak.time, value=peak.value),
+            quiet_top3_slots_06_22=quiet,
+        ),
+    )
+
+
 def calendar_days_with_context(
     *,
     calendar: CalendarRepository,
@@ -554,6 +690,36 @@ def build_prediction_tools(
         body = _to_json(response)
         body["summary"] = summarize_predictions(response)
         return body
+
+    def get_predictions_by_minute(arguments: Mapping[str, Any]) -> Any:
+        raw_sid = require_arg(arguments, "station_id")
+        raw_date = require_arg(arguments, "date")
+        raw_times = arguments.get("times")
+        if raw_times is None:
+            times = None
+        elif isinstance(raw_times, str):
+            times = [raw_times]
+        elif isinstance(raw_times, list) and all(isinstance(v, str) for v in raw_times):
+            times = raw_times
+        else:
+            raise ApiError(
+                422,
+                "INVALID_REQUEST",
+                "요청 값이 올바르지 않습니다. times 값의 형식이 올바르지 않습니다.",
+            )
+        raw_step = arguments.get("step_minutes")
+        response = query_minute_predictions(
+            stations=stations,
+            store=store,
+            station_id=parse_int_arg(raw_sid, "station_id"),
+            date=parse_date_arg(raw_date, "date"),
+            times=times,
+            step_minutes=None
+            if raw_step is None
+            else parse_int_arg(raw_step, "step_minutes"),
+            far_date_notice_days=far_date_notice_days,
+        )
+        return _to_json(response)
 
     def get_calendar(arguments: Mapping[str, Any]) -> Any:
         date_from = parse_date_arg(require_arg(arguments, "date_from"), "date_from")
@@ -654,6 +820,48 @@ def build_prediction_tools(
                 },
             ),
             get_predictions,
+        ),
+        ToolSpec(
+            ToolDefinition(
+                name="get_predictions_by_minute",
+                description=(
+                    "GET /api/v1/predictions/minutely — 시간대 예측을 분 단위로 보간한 "
+                    "'그 시각 무렵의 시간당 환산 승객 수'를 조회한다. '8시 10분', '8시 반쯤', "
+                    "'몇 시 몇 분쯤 가장 붐벼?'처럼 1시간보다 짧은 단위 질문에 사용한다. "
+                    "값은 그 몇 분 동안의 인원이 아니다. summary.peak_slot·quiet_top3_slots_06_22를 그대로 쓴다."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "station_id": {
+                            "type": "integer",
+                            "description": "역 번호 (필수)",
+                        },
+                        "date": {
+                            "type": "string",
+                            "description": "조회 운행일 YYYY-MM-DD (필수, KST)",
+                        },
+                        "times": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "특정 시각 HH:MM 목록 (05:00~24:00, 예: ['08:10']). "
+                                "생략하면 step_minutes 간격 전체"
+                            ),
+                        },
+                        "step_minutes": {
+                            "type": "integer",
+                            "description": (
+                                "times를 생략할 때 슬롯 간격(분): "
+                                f"{', '.join(str(s) for s in ALLOWED_STEP_MINUTES)}. "
+                                f"기본 {DEFAULT_STEP_MINUTES}"
+                            ),
+                        },
+                    },
+                    "required": ["station_id", "date"],
+                },
+            ),
+            get_predictions_by_minute,
         ),
         ToolSpec(
             ToolDefinition(

@@ -147,7 +147,9 @@
     return state.dates.find(d => d.date === dateStr) || null;
   }
 
-  // Fritsch-Carlson 단조 3차 Hermite(PCHIP) 보간: 정시(1:00..24:00)에서는 예측값과 정확히 일치
+  // Fritsch-Carlson 단조 3차 Hermite(PCHIP) 보간 (서버 api/interpolation.py와 같은 규칙)
+  // 시간대 h(h시~h+1시 합계)를 구간 중앙 h:30에 두므로 매시 30분 값은 그 시간대 예측값과 같다.
+  // 보간값은 그 시각 무렵의 시간당 환산 인원이며, 00:00~00:59는 운행일의 24시간대(익일 00~01시)로 본다.
   const _pchipSlopeCache = new WeakMap();
   function _getPchipSlopes(y) {
     let m = _pchipSlopeCache.get(y);
@@ -164,10 +166,11 @@
     _pchipSlopeCache.set(y, m);
     return m;
   }
+  const PCHIP_FIRST_KNOT_MINS = 90;
   function evalPchipAtMins(series24, totalMins) {
     const wrapped = ((totalMins % 1440) + 1440) % 1440;
-    const hourFloat = wrapped < 60 ? 24.0 : wrapped / 60.0;
-    const x = Math.max(0, Math.min(23, hourFloat - 1.0));
+    const mins = wrapped < 60 ? wrapped + 1440 : wrapped;
+    const x = Math.max(0, Math.min(23, (mins - PCHIP_FIRST_KNOT_MINS) / 60));
     const i = Math.min(22, Math.floor(x));
     const t = x - i;
     if (t === 0) return Math.max(0, Math.round(series24[i]));
@@ -870,6 +873,20 @@
 
   function buildSlots(dateStr, stationId, stepMins) {
     const slots = [];
+    if (stepMins === 60) {
+      // 1시간 단위는 보간하지 않고 시간대 예측값을 그대로 쓴다 (막대 h시 = h시~h+1시)
+      const pred = getStationSeries(dateStr, stationId);
+      const base = getBaselineSeries(dateStr, stationId);
+      for (let h = 5; h <= 24; h++) {
+        slots.push({
+          mins: h * 60,
+          label: formatHourRange(h),
+          pax: Math.max(0, Math.round(pred[h - 1])),
+          base: base ? Math.max(0, Math.round(base[h - 1])) : null,
+        });
+      }
+      return slots;
+    }
     for (let m = 300; m <= 1440; m += stepMins) {
       slots.push({
         mins: m,
@@ -977,7 +994,9 @@
       pinLabel: `PEAK ${peakSlot.label} · ${peakSlot.pax.toLocaleString()}명`,
     });
 
-    const resLabel = simpleResMins === 10 ? '10분 단위 보간 (05:00~24:00)' : '1시간 단위 (05~24시)';
+    const resLabel = simpleResMins === 10
+      ? '10분 단위 보간 · 시간당 환산 (05:00~24:00, 매시 30분 = 시간대 예측값)'
+      : '1시간 단위 (05~24시)';
     simpleLatency.textContent = fetchMs !== undefined ? `API 응답 ${fetchMs}ms · ${resLabel}` : resLabel;
   }
 

@@ -9,7 +9,7 @@ description: 부산 도시철도 1~4호선 역의 시간대별 예측 승객 수
 
 ## 0. 꼭 지킬 원칙
 
-1. **답변의 모든 수치는 이번 대화에서 받은 API 응답에서만 가져온다.** 기억, 상식, 다른 역·날짜 값으로 추정하거나 보간하지 않는다.
+1. **답변의 모든 수치는 이번 대화에서 받은 API 응답에서만 가져온다.** 기억, 상식, 다른 역·날짜 값으로 추정하거나 직접 보간하지 않는다. 분 단위 값은 서버가 보간해 준 `GET /api/v1/predictions/minutely` 응답만 쓰고, 보간값이라는 것을 밝힌다.
 2. **API 호출이 실패하면 수치를 말하지 않는다.** 실패 사실과 응답의 `message`를 전하고 할 수 있는 다음 행동을 안내한다.
 3. 값은 **역 전체의 승차+하차 합계 예측**이다. "혼잡률 %", "열차가 꽉 찬다", "승강장이 붐빈다"로 바꿔 말하지 않는다. "이용객이 많다/적다", "몇 명이 타고 내린다"로 표현한다.
 4. API는 **과거 평소 값을 주지 않는다.** "평소보다 많다/적다"는 말하지 않는다. 비교는 응답으로 받은 시간대·역·날짜끼리만 한다.
@@ -25,6 +25,7 @@ description: 부산 도시철도 1~4호선 역의 시간대별 예측 승객 수
 | `GET /api/v1/model-info` | 없음 | `model_version`, `generated_at`, 예측 가능 기간 `available_from`~`available_to`, `station_count`, `row_count` |
 | `GET /api/v1/stations` | `line_num`(1~4) 선택 | 역 목록. 역마다 `station_id`, `station_name`, `line_num`, `lat`, `lng` |
 | `GET /api/v1/predictions` | `station_id`, `date`(YYYY-MM-DD) 필수, `hour`(1~24) 선택·반복 가능 | 역 정보(`station_id`, `station_name`, `line_num`, `lat`, `lng`), `date`, `model_version`, `generated_at`, `lead_days`, `far_date_notice`, `predictions[]` |
+| `GET /api/v1/predictions/minutely` | `station_id`, `date` 필수. `time`(HH:MM, 05:00~24:00) 반복 가능 또는 `step_minutes`(5·10·15·30, 기본 10) | 역 정보, `date`, `model_version`, `generated_at`, `lead_days`, `far_date_notice`, `slots[]`(`time`, `value`, `is_interpolated`, `source_hours`), `summary`(`peak_slot`, `quiet_top3_slots_06_22`) |
 | `GET /api/v1/calendar` | `date_from`, `date_to`(YYYY-MM-DD, 포함) 필수, 최대 92일 | 날짜마다 `date`, `weekday`(월=1…일=7), `is_weekend`, `is_holiday`, `day_type` |
 
 `predictions[]`의 항목은 `hour`, `target_datetime`, `predicted_passengers`(소수 첫째 자리 실수)다. `hour`를 생략하면 1~24 전체를 받는다. 중복 `hour`는 서버가 제거하고 오름차순으로 돌려준다.
@@ -69,6 +70,7 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 | 404 | `STATION_NOT_FOUND` | 역 마스터에 없는 `station_id` | 역을 찾지 못했다고 알리고 역 목록으로 이름을 다시 확인한다 |
 | 404 / 405 / 422 | `INVALID_REQUEST` | 경로·메서드 오류, 필수 값 누락, 날짜 형식 오류 | 요청을 고쳐 한 번만 다시 호출한다. 또 실패하면 실패를 알린다 |
 | 422 | `INVALID_HOUR` | `hour`가 1~24 밖 | 요청을 고쳐 다시 호출한다. 고칠 수 없으면 시간대 범위를 설명한다 |
+| 422 | `INVALID_TIME` | `minutely`의 `time`이 HH:MM 형식이 아니거나 05:00~24:00 밖, `step_minutes`가 5·10·15·30이 아님 | 고칠 수 있으면 고쳐 한 번 다시 호출한다. 운행 시간 밖(01~05시)이면 분 단위 값이 없다고 안내한다 |
 | 422 | `INVALID_LINE` | `line_num`이 1~4 밖 | 1~4호선만 제공한다고 알린다 |
 | 422 | `DATE_OUT_OF_RANGE` | 그 역·날짜의 예측이 저장소에 없음 | 아래 "기간 판단"대로 안내한다 |
 | 503 | `PREDICTION_NOT_READY` | 저장소 부재·빈 저장소·스키마 위반, 일부 시간대 누락 | 예측이 아직 준비되지 않았다고 알린다. 다시 시도하지 않는다 |
@@ -80,6 +82,7 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 - `predicted_passengers`: 그 역의 한 시간 승차+하차 **예측** 인원. 답변에서는 정수로 반올림하고 "약"을 붙인다(4195.6 → 약 4,196명).
 - `hour=h`는 `date`의 h시~h+1시다. `hour=8`은 08~09시다. **`hour=24`는 `date` 다음 날 00~01시**이며 `target_datetime`도 다음 날 00:00이다. `date`의 00~01시는 전날 `date`의 `hour=24`다.
 - `hour` 1~4(01~05시)는 열차 운행이 없는 시간이라 값이 아주 작다. 이 시간은 비교·추천 대상에서 뺀다.
+- `minutely`의 `value`는 시간대 예측값을 구간 중앙(`hour=8`이면 08:30)에 두고 단조 3차 보간한 **그 시각 무렵의 시간당 환산 인원**이다. "그 10분 동안 몇 명"이 아니다. 매시 30분(`is_interpolated: false`)은 그 시간대 예측값과 같다. 보간은 시간대 값 사이를 넘지 않으므로 하루 피크는 항상 가장 붐비는 시간대의 30분 무렵이다.
 - 예측은 배치 추론이 미리 만들어 둔 값이다. 생성 시각은 `generated_at`이다.
 - `lead_days`는 예측 거리(운행일 - 생성일, 일)다. `far_date_notice`가 `true`면 먼 날짜 예측이라 가까운 날짜보다 정확도가 낮을 수 있다(7장 안내 문구). 기준 일수는 서버 설정이므로 직접 비교하지 않고 이 값을 따른다.
 - 예측 가능 기간의 길이는 고정되어 있지 않다. 항상 `model-info`의 `available_from`~`available_to`로 판단한다.
@@ -171,6 +174,8 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 | 점심 | 해당 날짜 | 12 (12~13시) |
 | 오전 / 오후 / 저녁 / 밤 | 해당 날짜 | 6–11 / 12–17 / 18–20 / 21–24 |
 | 8시, 아침 8시 | 해당 날짜 | 8 (08~09시) |
+| 8시 10분, 8시 반쯤, 18시 40분 | 해당 날짜 | `minutely`에 `time=08:10`·`08:30`·`18:40` |
+| 몇 시 몇 분쯤 가장 붐벼? 10분 단위로 알려 줘 | 해당 날짜 | `minutely`(`step_minutes` 생략 = 10분) |
 | 저녁 8시 | 해당 날짜 | 20 (20~21시) |
 | 오전·오후 없이 "6시" 등 1~11시 | 해당 날짜 | 7~11은 오전으로 본다. 5~6은 새벽(첫차 무렵)·오후 모두 가능하므로 되묻거나 두 시간을 함께 보여 준다. 1~4는 운행이 없는 시간이므로 오후(13~16시)로 보고, 해석을 밝힌다 |
 | ○일 밤 자정 직후, ○일 밤 12시 넘어서, 막차 무렵 | ○일 | 24 (○일 다음 날 00~01시) |
@@ -178,7 +183,7 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 
 - 출근·퇴근·오전 등 범위 해석은 기본값이다. 답변에 "출근 시간은 07~09시로 보고 조회했다"처럼 적는다.
 - "자정 직후"는 어느 날의 자정인지 모호하면 "내일 00~01시(= 오늘 `date`의 `hour=24`)"처럼 해석을 밝힌다. 이 경우 `date`가 바뀌어 예측 가능 기간 판단이 달라질 수 있다.
-- 시간대를 말할 때는 항상 "08~09시"처럼 범위로 쓰고, `hour=24`는 "다음 날 00~01시"로 쓴다.
+- 시간대를 말할 때는 항상 "08~09시"처럼 범위로 쓰고, `hour=24`는 "다음 날 00~01시"로 쓴다. 분 단위 값은 "08:10 무렵"처럼 시각으로 쓴다.
 
 ## 5. 질문 유형별 처리
 
@@ -212,6 +217,12 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 1. 두 날짜가 모두 예측 가능 기간 안인지 확인한 뒤 날짜마다 같은 역·같은 hour로 호출한다(하루 전체면 hour 생략).
 2. 하루 합계는 hour 5~24 값을 더해 구하고, "05시~다음 날 01시 합계"라고 밝힌다.
 3. 한 날짜가 없으면(`DATE_OUT_OF_RANGE`) 비교할 수 없다고 알리고 있는 날짜 값만 보여 준다.
+
+### 5.6 분 단위 조회 — "내일 서면역 8시 10분쯤 몇 명?", "몇 시 몇 분쯤 제일 붐벼?"
+
+1. 특정 시각이면 `minutely?station_id=…&date=…&time=08:10`, 가장 붐비는·한산한 시각이면 `time` 없이 호출한다.
+2. 답: "08:10 무렵 시간당 환산 약 3,992명(시간대 예측을 보간한 값)". 피크·한산은 `summary.peak_slot`, `summary.quiet_top3_slots_06_22`를 그대로 쓴다.
+3. 분 단위 값을 더해 하루·구간 합계를 만들지 않는다. 합계가 필요하면 `predictions`의 시간대 값을 쓴다.
 
 ## 6. 실패와 범위 밖 질문
 
