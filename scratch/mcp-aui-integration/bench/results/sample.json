@@ -1,0 +1,415 @@
+{
+  "label": "sample_192rows",
+  "predictions": "predictions_sample.parquet",
+  "date": "2026-12-01",
+  "warmup": 20,
+  "n": 300,
+  "env": {
+    "python": "3.12.3",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "cpu_count": 32,
+    "mcp": "2.4.0",
+    "fastapi": "0.165.0",
+    "polars": "2.0.0"
+  },
+  "parity_with_direct": {
+    "mcp_stdio": true,
+    "mcp_http_sse": true,
+    "mcp_http_json": true
+  },
+  "results": {
+    "direct": {
+      "model_info": {
+        "stats": {
+          "n": 300,
+          "p50": 0.018,
+          "p95": 0.023,
+          "mean": 0.019,
+          "min": 0.016
+        },
+        "bytes": 213
+      },
+      "search_stations": {
+        "stats": {
+          "n": 300,
+          "p50": 0.009,
+          "p95": 0.009,
+          "mean": 0.009,
+          "min": 0.008
+        },
+        "bytes": 282
+      },
+      "pred_1hour": {
+        "stats": {
+          "n": 300,
+          "p50": 0.932,
+          "p95": 1.03,
+          "mean": 0.935,
+          "min": 0.76
+        },
+        "bytes": 463
+      },
+      "pred_day": {
+        "stats": {
+          "n": 300,
+          "p50": 1.007,
+          "p95": 1.113,
+          "mean": 1.01,
+          "min": 0.863
+        },
+        "bytes": 3083
+      },
+      "minute_10m_day": {
+        "stats": {
+          "n": 300,
+          "p50": 1.713,
+          "p95": 1.824,
+          "mean": 1.718,
+          "min": 1.552
+        },
+        "bytes": 15731
+      },
+      "calendar_30d": {
+        "stats": {
+          "n": 300,
+          "p50": 0.056,
+          "p95": 0.065,
+          "mean": 0.057,
+          "min": 0.054
+        },
+        "bytes": 5483
+      }
+    },
+    "_cold_direct": [
+      {
+        "first_call_store_load_s": 0.02
+      },
+      {
+        "first_call_store_load_s": 0.021
+      },
+      {
+        "first_call_store_load_s": 0.018
+      },
+      {
+        "first_call_store_load_s": 0.019
+      },
+      {
+        "first_call_store_load_s": 0.018
+      }
+    ],
+    "mcp_stdio": {
+      "model_info": {
+        "stats": {
+          "n": 300,
+          "p50": 0.695,
+          "p95": 0.832,
+          "mean": 0.713,
+          "min": 0.603
+        },
+        "bytes": 213
+      },
+      "search_stations": {
+        "stats": {
+          "n": 300,
+          "p50": 0.631,
+          "p95": 0.785,
+          "mean": 0.649,
+          "min": 0.575
+        },
+        "bytes": 282
+      },
+      "pred_1hour": {
+        "stats": {
+          "n": 300,
+          "p50": 1.688,
+          "p95": 1.876,
+          "mean": 1.683,
+          "min": 1.415
+        },
+        "bytes": 463
+      },
+      "pred_day": {
+        "stats": {
+          "n": 300,
+          "p50": 1.655,
+          "p95": 1.775,
+          "mean": 1.66,
+          "min": 1.452
+        },
+        "bytes": 3083
+      },
+      "minute_10m_day": {
+        "stats": {
+          "n": 300,
+          "p50": 2.348,
+          "p95": 2.475,
+          "mean": 2.358,
+          "min": 2.122
+        },
+        "bytes": 15731
+      },
+      "calendar_30d": {
+        "stats": {
+          "n": 300,
+          "p50": 0.744,
+          "p95": 0.874,
+          "mean": 0.761,
+          "min": 0.681
+        },
+        "bytes": 5483
+      }
+    },
+    "_cold_mcp_stdio": [
+      {
+        "initialize_s": 3.8,
+        "list_tools_s": 0.001,
+        "first_call_store_load_s": 0.01,
+        "total_s": 3.811
+      },
+      {
+        "initialize_s": 3.819,
+        "list_tools_s": 0.001,
+        "first_call_store_load_s": 0.01,
+        "total_s": 3.83
+      },
+      {
+        "initialize_s": 3.8,
+        "list_tools_s": 0.001,
+        "first_call_store_load_s": 0.01,
+        "total_s": 3.811
+      },
+      {
+        "initialize_s": 3.8,
+        "list_tools_s": 0.001,
+        "first_call_store_load_s": 0.01,
+        "total_s": 3.811
+      },
+      {
+        "initialize_s": 3.832,
+        "list_tools_s": 0.001,
+        "first_call_store_load_s": 0.009,
+        "total_s": 3.842
+      }
+    ],
+    "mcp_http_sse": {
+      "model_info": {
+        "stats": {
+          "n": 300,
+          "p50": 1.303,
+          "p95": 1.543,
+          "mean": 1.33,
+          "min": 1.185
+        },
+        "bytes": 213
+      },
+      "search_stations": {
+        "stats": {
+          "n": 300,
+          "p50": 1.313,
+          "p95": 1.58,
+          "mean": 1.344,
+          "min": 1.173
+        },
+        "bytes": 282
+      },
+      "pred_1hour": {
+        "stats": {
+          "n": 300,
+          "p50": 2.437,
+          "p95": 2.762,
+          "mean": 2.466,
+          "min": 2.212
+        },
+        "bytes": 463
+      },
+      "pred_day": {
+        "stats": {
+          "n": 300,
+          "p50": 2.438,
+          "p95": 2.676,
+          "mean": 2.459,
+          "min": 2.23
+        },
+        "bytes": 3083
+      },
+      "minute_10m_day": {
+        "stats": {
+          "n": 300,
+          "p50": 3.357,
+          "p95": 3.739,
+          "mean": 3.652,
+          "min": 3.161
+        },
+        "bytes": 15731
+      },
+      "calendar_30d": {
+        "stats": {
+          "n": 300,
+          "p50": 1.41,
+          "p95": 1.633,
+          "mean": 1.437,
+          "min": 1.282
+        },
+        "bytes": 5483
+      }
+    },
+    "_cold_mcp_http_sse_connect": [
+      {
+        "initialize_s": 0.0102,
+        "list_tools_s": 0.0031
+      },
+      {
+        "initialize_s": 0.0102,
+        "list_tools_s": 0.0024
+      },
+      {
+        "initialize_s": 0.0107,
+        "list_tools_s": 0.0025
+      },
+      {
+        "initialize_s": 0.0106,
+        "list_tools_s": 0.0026
+      },
+      {
+        "initialize_s": 0.0106,
+        "list_tools_s": 0.0025
+      }
+    ],
+    "mcp_http_json": {
+      "model_info": {
+        "stats": {
+          "n": 300,
+          "p50": 0.821,
+          "p95": 0.94,
+          "mean": 0.831,
+          "min": 0.743
+        },
+        "bytes": 213
+      },
+      "search_stations": {
+        "stats": {
+          "n": 300,
+          "p50": 0.772,
+          "p95": 0.891,
+          "mean": 0.793,
+          "min": 0.733
+        },
+        "bytes": 282
+      },
+      "pred_1hour": {
+        "stats": {
+          "n": 300,
+          "p50": 1.922,
+          "p95": 2.192,
+          "mean": 1.955,
+          "min": 1.669
+        },
+        "bytes": 463
+      },
+      "pred_day": {
+        "stats": {
+          "n": 300,
+          "p50": 1.946,
+          "p95": 2.099,
+          "mean": 1.952,
+          "min": 1.776
+        },
+        "bytes": 3083
+      },
+      "minute_10m_day": {
+        "stats": {
+          "n": 300,
+          "p50": 2.718,
+          "p95": 2.855,
+          "mean": 2.719,
+          "min": 2.514
+        },
+        "bytes": 15731
+      },
+      "calendar_30d": {
+        "stats": {
+          "n": 300,
+          "p50": 0.86,
+          "p95": 1.036,
+          "mean": 0.89,
+          "min": 0.812
+        },
+        "bytes": 5483
+      }
+    },
+    "_cold_mcp_http_json_connect": [
+      {
+        "initialize_s": 0.0101,
+        "list_tools_s": 0.002
+      },
+      {
+        "initialize_s": 0.0107,
+        "list_tools_s": 0.0025
+      },
+      {
+        "initialize_s": 0.0095,
+        "list_tools_s": 0.0024
+      },
+      {
+        "initialize_s": 0.0097,
+        "list_tools_s": 0.002
+      },
+      {
+        "initialize_s": 0.0106,
+        "list_tools_s": 0.002
+      }
+    ],
+    "rest_http": {
+      "model_info": {
+        "stats": {
+          "n": 300,
+          "p50": 0.51,
+          "p95": 0.648,
+          "mean": 0.532,
+          "min": 0.475
+        },
+        "bytes": 172
+      },
+      "pred_1hour": {
+        "stats": {
+          "n": 300,
+          "p50": 1.569,
+          "p95": 1.892,
+          "mean": 1.614,
+          "min": 1.399
+        },
+        "bytes": 328
+      },
+      "pred_day": {
+        "stats": {
+          "n": 300,
+          "p50": 1.582,
+          "p95": 1.716,
+          "mean": 1.586,
+          "min": 1.412
+        },
+        "bytes": 2327
+      },
+      "minute_10m_day": {
+        "stats": {
+          "n": 300,
+          "p50": 2.234,
+          "p95": 2.373,
+          "mean": 2.243,
+          "min": 2.046
+        },
+        "bytes": 14406
+      },
+      "calendar_30d": {
+        "stats": {
+          "n": 300,
+          "p50": 0.537,
+          "p95": 0.651,
+          "mean": 0.554,
+          "min": 0.497
+        },
+        "bytes": 2821
+      }
+    }
+  }
+}
