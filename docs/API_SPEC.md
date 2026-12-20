@@ -355,7 +355,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | 필드 | 출처 |
 | --- | --- |
 | `model.model_version`, `feature_set`, `primary_tier`, `trained_at`, `train_date_from/to` | 활성 체크포인트 `model_manifest.json` (없으면 `metrics.json`) |
-| `model.metrics` | `artifacts/baseline/metrics.json`의 주 Tier `accurate_track_ensemble` (`rmse`, `mae`, `wape`, `peak_mae`, `r2`, `pearson_r`) |
+| `model.metrics` | `artifacts/baseline/metrics.json`의 주 Tier `ensemble`(Random Forest + LightGBM 결합) (`rmse`, `mae`, `wape`, `peak_mae`, `r2`, `pearson_r`) |
 | `model.promotion_decision` | `metrics.json`의 `promotion_gate.decision` |
 | `training_in_progress` | GPU 학습 락(`.gpu.lock`) 존재 여부 |
 | `last_runs[]` | `artifacts/ops/ops_run_manifest.json`(sync_and_train), `ops_predict_manifest.json`(batch_predict)의 `workflow`, `status`, `ops_state`, `action`, `promoted`, `executed_at`, `agent.summary` |

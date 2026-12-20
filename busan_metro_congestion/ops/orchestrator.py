@@ -55,7 +55,7 @@ from busan_metro_congestion.ops.monitor import (
     inspect_operational_data_health,
 )
 from busan_metro_congestion.ops.reporter import redact_secrets
-from busan_metro_congestion.preprocess.gap_safe import GAP_DAYS
+from busan_metro_congestion.preprocess.same_week import MAX_HISTORY_GAP_DAYS
 
 logger = logging.getLogger("ops_orchestrator")
 
@@ -124,12 +124,10 @@ def _read_baseline_rmse(metrics_path: Path) -> float | None:
         payload = json.loads(metrics_path.read_text(encoding="utf-8"))
         primary = payload.get("primary_tier")
         if primary and primary in payload.get("tiers", {}):
-            rmse = (
-                payload["tiers"][primary].get("accurate_track_ensemble", {}).get("rmse")
-            )
+            rmse = payload["tiers"][primary].get("ensemble", {}).get("rmse")
             if isinstance(rmse, (int, float)):
                 return float(rmse)
-        rmse = payload.get("models", {}).get("accurate_track_ensemble", {}).get("rmse")
+        rmse = payload.get("models", {}).get("ensemble", {}).get("rmse")
         if isinstance(rmse, (int, float)):
             return float(rmse)
     except Exception:
@@ -436,8 +434,8 @@ class OpsConfig:
     station_master_path: Path = REFERENCE_DATA_DIR / "station_master.parquet"
     calendar_master_path: Path = REFERENCE_DATA_DIR / "calendar_master.parquet"
     gpu_lock_path: Path = DEFAULT_GPU_LOCK_PATH
-    gap_days_limit: int = GAP_DAYS
-    horizon_days: int = 14
+    gap_days_limit: int = MAX_HISTORY_GAP_DAYS
+    horizon_days: int | None = None
     fallback_ratio_warn: float = DEFAULT_FALLBACK_RATIO_WARN
     drift_rmse_ratio_warn: float = DEFAULT_DRIFT_RMSE_RATIO_WARN
     zero_ratio_warn: float = DEFAULT_ZERO_RATIO_WARN
@@ -1221,7 +1219,6 @@ class OpsOrchestrator:
         self,
         *,
         days: int | None = None,
-        track: str = "accurate",
         tier: str = "auto",
         dry_run: bool = False,
     ) -> dict[str, Any]:
@@ -1251,7 +1248,6 @@ class OpsOrchestrator:
         try:
             pred_result = self._predict_fn(
                 days=eff_days,
-                track=track,
                 tier=tier,
                 checkpoint_dir=self.cfg.checkpoint_dir,
                 output_path=self.cfg.predictions_path,

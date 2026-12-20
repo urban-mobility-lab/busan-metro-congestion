@@ -33,10 +33,12 @@ from busan_metro_congestion.preprocess.features import (
     run_feature_pipeline as real_run_feature_pipeline,
 )
 from busan_metro_congestion.preprocess.gap_safe import (
-    GAP_DAYS,
     TIER0_FEATURES,
-    TIER1B_FEATURES,
     StationProfileEncoder,
+)
+from busan_metro_congestion.preprocess.same_week import (
+    MAIN_TIER_FEATURES,
+    MAX_HISTORY_GAP_DAYS,
 )
 from busan_metro_congestion.preprocess.subway import StationTargetEncoder
 from busan_metro_congestion.run_pipeline import (
@@ -45,7 +47,7 @@ from busan_metro_congestion.run_pipeline import (
     _build_rf_model,
     _load_existing_champion_metrics,
     _optimize_two_weights_rmse,
-    _parse_da_cfg,
+    _resolve_max_gap_days,
     _resolve_tier_configs,
     _save_checkpoints_atomic,
     load_config,
@@ -57,7 +59,7 @@ from tests.test_gap_safe_models import make_synthetic_operational_df
 FAST_TEST_CONFIG: dict[str, Any] = {
     "project": {"seed": 42, "version": "0.2.0"},
     "model": {
-        "gap_days": GAP_DAYS,
+        "max_gap_days": MAX_HISTORY_GAP_DAYS,
         "tier0": {
             "lightgbm": {
                 "n_estimators": 12,
@@ -78,19 +80,6 @@ FAST_TEST_CONFIG: dict[str, Any] = {
                 "min_samples_leaf": 2,
                 "max_samples": 0.5,
                 "n_jobs": 2,
-            },
-            "day_ahead": {
-                "hidden_dim": 12,
-                "embedding_dim": 6,
-                "num_layers": 1,
-                "dropout": 0.0,
-                "lr": 0.003,
-                "weight_decay": 0.0001,
-                "epochs": 2,
-                "tune_epochs": 1,
-                "final_epochs": 2,
-                "batch_size": 32,
-                "seeds": [42],
             },
         },
         "tier1b": {
@@ -113,19 +102,6 @@ FAST_TEST_CONFIG: dict[str, Any] = {
                 "min_samples_leaf": 3,
                 "max_samples": 0.4,
                 "n_jobs": 2,
-            },
-            "day_ahead": {
-                "hidden_dim": 16,
-                "embedding_dim": 8,
-                "num_layers": 2,
-                "dropout": 0.1,
-                "lr": 0.002,
-                "weight_decay": 0.0002,
-                "epochs": 2,
-                "tune_epochs": 1,
-                "final_epochs": 2,
-                "batch_size": 32,
-                "seeds": [42, 43],
             },
         },
     },
@@ -172,16 +148,13 @@ def test_load_config_and_helper_utilities(
     # 실제 운영 configs/config.yaml 로드 및 tier0 / tier1b 전체 모델 빌더 전파 검증
     prod_cfg = load_config()
     for tier_name in ("tier0", "tier1b"):
-        lgb_cfg, rf_cfg, da_cfg_tier = _resolve_tier_configs(
-            prod_cfg["model"], tier_name
-        )
+        lgb_cfg, rf_cfg = _resolve_tier_configs(prod_cfg["model"], tier_name)
         lgb_model = _build_lgb_model(
             lgb_cfg, seed=42, section=f"model.{tier_name}.lightgbm"
         )
         rf_model = _build_rf_model(
             rf_cfg, seed=42, section=f"model.{tier_name}.random_forest"
         )
-        da_parsed = _parse_da_cfg(da_cfg_tier, seed=42, is_tune=False)
 
         lgb_params = lgb_model.get_params()
         for key in (
@@ -208,29 +181,17 @@ def test_load_config_and_helper_utilities(
             "n_jobs",
         ):
             assert rf_params[key] == pytest.approx(rf_cfg[key])
-
-        for key in (
-            "hidden_dim",
-            "embedding_dim",
-            "num_layers",
-            "dropout",
-            "lr",
-            "weight_decay",
-            "epochs",
-            "batch_size",
-        ):
-            assert da_parsed[key] == pytest.approx(da_cfg_tier[key])
-        assert da_parsed["seeds"] == tuple(int(s) for s in da_cfg_tier["seeds"])
+    assert _resolve_max_gap_days(prod_cfg["model"]) == MAX_HISTORY_GAP_DAYS
 
     # RF max_depth=None(무제한 깊이) 허용 계약 검증
-    t0_lgb_cfg, t0_rf_cfg, t0_da_cfg = _resolve_tier_configs(prod_cfg["model"], "tier0")
+    t0_lgb_cfg, t0_rf_cfg = _resolve_tier_configs(prod_cfg["model"], "tier0")
     rf_unlimited = _build_rf_model({**t0_rf_cfg, "max_depth": None}, seed=42)
     assert rf_unlimited.max_depth is None
 
     # 필수 섹션/하위 섹션/키 누락 시 하드코딩 폴백 없이 ValueError 발생 검증
     with pytest.raises(ValueError, match="model.tier0"):
         _resolve_tier_configs({}, "tier0")
-    for sub_key in ("lightgbm", "random_forest", "day_ahead"):
+    for sub_key in ("lightgbm", "random_forest"):
         incomplete_tier = {
             k: v for k, v in prod_cfg["model"]["tier0"].items() if k != sub_key
         }
@@ -244,19 +205,18 @@ def test_load_config_and_helper_utilities(
         _build_rf_model(
             {k: v for k, v in t0_rf_cfg.items() if k != "max_depth"}, seed=42
         )
-    with pytest.raises(ValueError, match="hidden_dim"):
-        _parse_da_cfg(
-            {k: v for k, v in t0_da_cfg.items() if k != "hidden_dim"},
-            seed=42,
-            is_tune=False,
-        )
+    # 실적 공백 한도: 정수 1~728만 허용 (2년 전 실적까지만 구현되어 있으므로 상한 초과 거부)
+    assert _resolve_max_gap_days({"max_gap_days": 1}) == 1
+    for bad_gap in (0, MAX_HISTORY_GAP_DAYS + 1, 364.0, True, "728"):
+        with pytest.raises(ValueError, match="max_gap_days"):
+            _resolve_max_gap_days({"max_gap_days": bad_gap})
 
-    # run_pipeline 수준의 엄격 설정 실패 경로 (project.seed, model, gap_days, DEFAULT_CONFIG_PATH 부재)
+    # run_pipeline 수준의 엄격 설정 실패 경로 (project.seed, model, max_gap_days, DEFAULT_CONFIG_PATH 부재)
     with pytest.raises(ValueError, match="project.seed"):
         run_pipeline(step="train_eval", config_dict={})
     with pytest.raises(ValueError, match="'model'"):
         run_pipeline(step="train_eval", config_dict={"project": {"seed": 42}})
-    with pytest.raises(ValueError, match="gap_days"):
+    with pytest.raises(ValueError, match="max_gap_days"):
         run_pipeline(
             step="train_eval", config_dict={"project": {"seed": 42}, "model": {}}
         )
@@ -276,26 +236,7 @@ def test_load_config_and_helper_utilities(
     w1_rev, w2_rev = _optimize_two_weights_rmse(y, y.copy(), y - 60.0)
     assert w1_rev > 0.99 and w2_rev < 0.01
 
-    # 3) _parse_da_cfg tune vs final 분기 (tune_epochs / final_epochs 오버라이드 및 epochs 기본값)
-    da_cfg = {
-        **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
-        "tune_epochs": 5,
-        "final_epochs": 25,
-        "seeds": [11, 22, 33],
-    }
-    tune_parsed = _parse_da_cfg(da_cfg, seed=7, is_tune=True)
-    final_parsed = _parse_da_cfg(da_cfg, seed=7, is_tune=False)
-    assert tune_parsed["epochs"] == 5 and tune_parsed["seeds"] == (7,)
-    assert final_parsed["epochs"] == 25 and final_parsed["seeds"] == (11, 22, 33)
-
-    da_cfg_epochs_only = {
-        k: v for k, v in da_cfg.items() if k not in ("tune_epochs", "final_epochs")
-    }
-    da_cfg_epochs_only["epochs"] = 18
-    assert _parse_da_cfg(da_cfg_epochs_only, seed=7, is_tune=True)["epochs"] == 18
-    assert _parse_da_cfg(da_cfg_epochs_only, seed=7, is_tune=False)["epochs"] == 18
-
-    # 4) _load_existing_champion_metrics: 미존재 / 손상 JSON / 레거시 포맷 / 2-Tier 포맷
+    # 3) _load_existing_champion_metrics: 미존재 / 손상 JSON / 단일 models 포맷 / 2-Tier 포맷 / 다른 지표 키
     assert _load_existing_champion_metrics(tmp_path / "missing.json") is None
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("{not-valid-json", encoding="utf-8")
@@ -303,7 +244,7 @@ def test_load_config_and_helper_utilities(
 
     legacy = tmp_path / "legacy_metrics.json"
     legacy.write_text(
-        json.dumps({"models": {"accurate_track_ensemble": {"rmse": 88.5}}}),
+        json.dumps({"models": {"ensemble": {"rmse": 88.5}}}),
         encoding="utf-8",
     )
     assert _load_existing_champion_metrics(legacy) == {"rmse": 88.5}
@@ -313,12 +254,26 @@ def test_load_config_and_helper_utilities(
         json.dumps(
             {
                 "primary_tier": "tier1b",
-                "tiers": {"tier1b": {"accurate_track_ensemble": {"rmse": 42.0}}},
+                "tiers": {"tier1b": {"ensemble": {"rmse": 42.0}}},
             }
         ),
         encoding="utf-8",
     )
     assert _load_existing_champion_metrics(v2_metrics) == {"rmse": 42.0}
+
+    # 결합 모델 지표 키가 다른 체크포인트(예: LSTM 결합 트랙)는 비교 기준으로 쓰지 않는다
+    other_key = tmp_path / "other_key_metrics.json"
+    other_key.write_text(
+        json.dumps(
+            {
+                "primary_tier": "tier1b",
+                "tiers": {"tier1b": {"accurate_track_ensemble": {"rmse": 42.0}}},
+                "models": {"accurate_track_ensemble": {"rmse": 42.0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _load_existing_champion_metrics(other_key) is None
 
 
 def test_run_pipeline_preprocess_step(isolated_sample_pipeline: Path):
@@ -342,7 +297,7 @@ def test_run_pipeline_short_sample_trains_tier0_and_propagates_config(
     custom_cfg: dict[str, Any] = {
         "project": {"seed": 42, "version": "0.2.1"},
         "model": {
-            "gap_days": 84,
+            "max_gap_days": 400,
             "tier0": {
                 "lightgbm": {
                     **FAST_TEST_CONFIG["model"]["tier0"]["lightgbm"],
@@ -353,16 +308,6 @@ def test_run_pipeline_short_sample_trains_tier0_and_propagates_config(
                     **FAST_TEST_CONFIG["model"]["tier0"]["random_forest"],
                     "n_estimators": 7,
                     "max_depth": 5,
-                },
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
-                    "hidden_dim": 12,
-                    "embedding_dim": 6,
-                    "num_layers": 1,
-                    "dropout": 0.0,
-                    "tune_epochs": 1,
-                    "final_epochs": 2,
-                    "seeds": [42, 43],
                 },
             },
             "tier1b": FAST_TEST_CONFIG["model"]["tier1b"],
@@ -383,15 +328,14 @@ def test_run_pipeline_short_sample_trains_tier0_and_propagates_config(
     assert res["feature_set"] == OPERATIONAL_FEATURE_SET
     assert res["primary_tier"] == "tier0"
     assert res["tier1b_available"] is False
-    assert res["gap_days"] == 84
+    assert res["max_gap_days"] == 400
     assert res["promoted"] is True
     assert res["promotion_gate"]["decision"] == "auto_promote"
 
     # config.yaml 파라미터가 실제 모델·매니페스트에 전파되었는지 검증
     assert res["models"]["tier0"]["lgbm"].n_estimators == 11
     assert res["models"]["tier0"]["rf"].n_estimators == 7
-    assert res["models"]["tier0"]["day_ahead"].arch_config["hidden_dim"] == 12
-    assert len(res["models"]["tier0"]["day_ahead"].models) == 2
+    assert set(res["models"]["tier0"]) == {"lgbm", "rf"}
 
     ckpt_dir = out_dir / "checkpoints"
     paths = get_checkpoint_paths(ckpt_dir)
@@ -400,15 +344,15 @@ def test_run_pipeline_short_sample_trains_tier0_and_propagates_config(
         "profile_encoder",
         "tier0_lgbm",
         "tier0_rf",
-        "tier0_day_ahead",
         "manifest",
     ):
         assert paths[k].exists() and paths[k].stat().st_size > 0
     assert not paths["tier1b_lgbm"].exists()
+    assert not any(p.suffix == ".pt" for p in paths["manifest"].parent.iterdir())
 
     manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
-    assert manifest["gap_days"] == 84
-    assert manifest["model_version"].startswith("0.2.1-gapsafe84-")
+    assert manifest["max_gap_days"] == 400
+    assert manifest["model_version"].startswith("0.2.1-sameweek400-")
     assert manifest["tiers"]["tier0"]["available"] is True
     assert manifest["tiers"]["tier0"]["selected_features"] == TIER0_FEATURES
     assert (
@@ -425,12 +369,12 @@ def test_run_pipeline_short_sample_trains_tier0_and_propagates_config(
     assert (out_dir / "metrics.json").exists()
 
 
-def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
+def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_7files(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    """다개년 데이터(640일)에서 Tier 1b+Tier 0 동시 학습, 전체 기간 재학습 및 9파일 원자적 교체를 검증합니다."""
+    """다개년 데이터(900일)에서 Tier 1b+Tier 0 동시 학습, 2년 전 실적 입력 평가, 전체 기간 재학습 및 7파일 원자적 교체를 검증합니다."""
     df_multi = make_synthetic_operational_df(
-        date(2023, 1, 1), days=640, stations=(101, 102)
+        date(2023, 1, 1), days=900, stations=(101, 102)
     )
     feat_path = tmp_path / "metro_features_operational.parquet"
     df_multi.write_parquet(feat_path)
@@ -447,7 +391,7 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
     assert res["tier1b_available"] is True
     assert res["promoted"] is True
 
-    # Tier 0 vs Tier 1b 별도 하이퍼파라미터 격리 전파 검증 (트리 + 신경망 구조·시드)
+    # Tier 0 vs Tier 1b 별도 하이퍼파라미터 격리 전파 검증
     assert res["models"]["tier0"]["lgbm"].n_estimators == 12
     assert res["models"]["tier1b"]["lgbm"].n_estimators == 17
     assert res["models"]["tier0"]["lgbm"].learning_rate == pytest.approx(0.1)
@@ -456,20 +400,11 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
     assert res["models"]["tier1b"]["rf"].n_estimators == 11
     assert res["models"]["tier0"]["rf"].max_depth == 5
     assert res["models"]["tier1b"]["rf"].max_depth == 8
-    assert res["models"]["tier0"]["day_ahead"].arch_config["hidden_dim"] == 12
-    assert res["models"]["tier1b"]["day_ahead"].arch_config["hidden_dim"] == 16
-    assert res["models"]["tier0"]["day_ahead"].arch_config["embedding_dim"] == 6
-    assert res["models"]["tier1b"]["day_ahead"].arch_config["embedding_dim"] == 8
-    assert res["models"]["tier0"]["day_ahead"].arch_config["num_layers"] == 1
-    assert res["models"]["tier1b"]["day_ahead"].arch_config["num_layers"] == 2
-    assert res["models"]["tier0"]["day_ahead"].arch_config["dropout"] == pytest.approx(
-        0.0
-    )
-    assert res["models"]["tier1b"]["day_ahead"].arch_config["dropout"] == pytest.approx(
-        0.1
-    )
-    assert len(res["models"]["tier0"]["day_ahead"].models) == 1
-    assert len(res["models"]["tier1b"]["day_ahead"].models) == 2
+    assert res["models"]["tier1b"]["lgbm"].n_features_in_ == len(MAIN_TIER_FEATURES)
+    assert res["models"]["tier0"]["lgbm"].n_features_in_ == len(TIER0_FEATURES)
+    for weights in (res["tier0_weights"], res["tier1b_weights"]):
+        assert set(weights) == {"w_rf", "w_lgb"}
+        assert weights["w_rf"] + weights["w_lgb"] == pytest.approx(1.0)
 
     ckpt_dir = out_dir / "checkpoints"
     paths = get_checkpoint_paths(ckpt_dir)
@@ -477,7 +412,7 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
         assert paths[k].exists() and paths[k].stat().st_size > 0, f"누락: {k}"
 
     manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
-    assert manifest["gap_days"] == GAP_DAYS
+    assert manifest["max_gap_days"] == MAX_HISTORY_GAP_DAYS
     assert manifest["primary_tier"] == "tier1b"
     # 날짜 미지정 시 전체 수집 기간 재학습 검증
     assert manifest["train_row_count"] == len(df_multi)
@@ -488,7 +423,7 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
         manifest["train_date_range"]["max_date"] == df_multi["date"].max().isoformat()
     )
     assert manifest["tiers"]["tier1b"]["available"] is True
-    assert manifest["tiers"]["tier1b"]["selected_features"] == TIER1B_FEATURES
+    assert manifest["tiers"]["tier1b"]["selected_features"] == MAIN_TIER_FEATURES
     assert (
         manifest["tiers"]["tier1b"]["hyperparameters"]
         == FAST_TEST_CONFIG["model"]["tier1b"]
@@ -508,8 +443,17 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
     metrics_saved = json.loads((out_dir / "metrics.json").read_text(encoding="utf-8"))
     assert "tier0" in metrics_saved["tiers"] and "tier1b" in metrics_saved["tiers"]
     assert metrics_saved["models"] == metrics_saved["tiers"]["tier1b"]
+    assert set(metrics_saved["tiers"]["tier0"]) == {
+        "lightgbm",
+        "random_forest",
+        "ensemble",
+    }
+    # 홀드아웃(마지막 20%)은 2년 전 실적이 있으므로, 1년 전 실적 자리에 2년 전 실적을 넣은 평가가 기록된다
+    two_year = metrics_saved["tiers"]["tier1b"]["ensemble_two_years_ago"]
+    assert two_year is not None and two_year["row_count"] > 0
+    assert np.isfinite(two_year["rmse"]) and two_year["rmse"] > 0
 
-    # 2-Tier 9개 파일 원자적 교체 순서(model_manifest.json 최후 커밋) 및 Tier 1b 저장 실패 롤백 검증
+    # 2-Tier 7개 파일 원자적 교체 순서(model_manifest.json 최후 커밋) 및 Tier 1b 저장 실패 롤백 검증
     active_ckpt_dir = resolve_checkpoint_dir(ckpt_dir)
     stn_enc = StationTargetEncoder.load_mapping(paths["target_encoder"])
     prof_enc = StationProfileEncoder.load_mapping(paths["profile_encoder"])
@@ -527,21 +471,22 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
         profile_encoder=prof_enc,
         tier0_lgb=res["models"]["tier0"]["lgbm"],
         tier0_rf=res["models"]["tier0"]["rf"],
-        tier0_da=res["models"]["tier0"]["day_ahead"],
         manifest_payload=manifest,
         tier1b_lgb=res["models"]["tier1b"]["lgbm"],
         tier1b_rf=res["models"]["tier1b"]["rf"],
-        tier1b_da=res["models"]["tier1b"]["day_ahead"],
     )
-    assert len(replaced_targets) == 9
+    assert len(replaced_targets) == 7
     assert replaced_targets[-1] == "model_manifest.json"
     monkeypatch.undo()
 
     orig_bytes = {k: paths[k].read_bytes() for k in paths}
 
-    class _FailingTier1bDA:
-        def save(self, path: Path | str) -> None:
+    class _FailingBooster:
+        def save_model(self, path: str) -> None:
             raise OSError("simulated tier1b save failure")
+
+    class _FailingTier1bLgb:
+        booster_ = _FailingBooster()
 
     with pytest.raises(OSError, match="simulated tier1b save failure"):
         _save_checkpoints_atomic(
@@ -550,11 +495,9 @@ def test_run_pipeline_multiyear_trains_2tier_full_retrain_and_atomic_9files(
             profile_encoder=prof_enc,
             tier0_lgb=res["models"]["tier0"]["lgbm"],
             tier0_rf=res["models"]["tier0"]["rf"],
-            tier0_da=res["models"]["tier0"]["day_ahead"],
             manifest_payload=manifest,
-            tier1b_lgb=res["models"]["tier1b"]["lgbm"],
+            tier1b_lgb=_FailingTier1bLgb(),
             tier1b_rf=res["models"]["tier1b"]["rf"],
-            tier1b_da=_FailingTier1bDA(),  # type: ignore[arg-type]
         )
     for k, b in orig_bytes.items():
         assert paths[k].read_bytes() == b
@@ -565,20 +508,7 @@ def test_run_pipeline_promotion_gate_all_enforcement_branches(
     tmp_path: Path, isolated_sample_pipeline: Path
 ):
     """승격 게이트의 hard_reject/gray_zone 보존, 커스텀 악화 상한 전파, auto_promote 교체 및 enforce=False 동작을 검증합니다."""
-    gate_cfg = {
-        **FAST_TEST_CONFIG,
-        "model": {
-            **FAST_TEST_CONFIG["model"],
-            "tier0": {
-                **FAST_TEST_CONFIG["model"]["tier0"],
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
-                    "tune_epochs": 1,
-                    "final_epochs": 1,
-                },
-            },
-        },
-    }
+    gate_cfg = FAST_TEST_CONFIG
     out_dir = tmp_path / "gate_test"
     run_pipeline(
         step="all",
@@ -592,15 +522,15 @@ def test_run_pipeline_promotion_gate_all_enforcement_branches(
     eval_comp_path = out_dir / "eval_comparison.json"
 
     base_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-    actual_rmse = float(base_metrics["models"]["accurate_track_ensemble"]["rmse"])
-    actual_peak = float(base_metrics["models"]["accurate_track_ensemble"]["peak_mae"])
+    actual_rmse = float(base_metrics["models"]["ensemble"]["rmse"])
+    actual_peak = float(base_metrics["models"]["ensemble"]["peak_mae"])
 
     def _set_champion_metrics(rmse_val: float, peak_val: float) -> bytes:
         data = json.loads(metrics_path.read_text(encoding="utf-8"))
-        data["tiers"]["tier0"]["accurate_track_ensemble"]["rmse"] = rmse_val
-        data["tiers"]["tier0"]["accurate_track_ensemble"]["peak_mae"] = peak_val
-        data["models"]["accurate_track_ensemble"]["rmse"] = rmse_val
-        data["models"]["accurate_track_ensemble"]["peak_mae"] = peak_val
+        data["tiers"]["tier0"]["ensemble"]["rmse"] = rmse_val
+        data["tiers"]["tier0"]["ensemble"]["peak_mae"] = peak_val
+        data["models"]["ensemble"]["rmse"] = rmse_val
+        data["models"]["ensemble"]["peak_mae"] = peak_val
         metrics_path.write_text(json.dumps(data), encoding="utf-8")
         return metrics_path.read_bytes()
 
@@ -693,29 +623,7 @@ def test_run_pipeline_custom_date_range_and_holdout_isolation(tmp_path: Path):
     polluted_feat_path = tmp_path / "features_3y_polluted.parquet"
     df_3y_polluted.write_parquet(polluted_feat_path)
 
-    fast_1ep = {
-        **FAST_TEST_CONFIG,
-        "model": {
-            **FAST_TEST_CONFIG["model"],
-            "tier0": {
-                **FAST_TEST_CONFIG["model"]["tier0"],
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
-                    "tune_epochs": 1,
-                    "final_epochs": 1,
-                },
-            },
-            "tier1b": {
-                **FAST_TEST_CONFIG["model"]["tier1b"],
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier1b"]["day_ahead"],
-                    "tune_epochs": 1,
-                    "final_epochs": 1,
-                    "seeds": [42],
-                },
-            },
-        },
-    }
+    fast_1ep = FAST_TEST_CONFIG
     out_clean = tmp_path / "custom_range_clean"
     res_clean = run_pipeline(
         step="train_eval",
@@ -830,14 +738,14 @@ def test_run_pipeline_tier1b_value_error_falls_back_to_tier0(
     feat_path = tmp_path / "multi_fallback.parquet"
     df_multi.write_parquet(feat_path)
 
-    real_fit_da = pipeline_mod.fit_day_ahead_bundle
+    real_fit_trees = pipeline_mod._fit_predict_tier_trees
 
     def _fail_tier1b_only(*args: Any, **kwargs: Any):
-        if kwargs.get("mode") == "gap77_yoy":
-            raise ValueError("simulated insufficient tier1b encoder window")
-        return real_fit_da(*args, **kwargs)
+        if kwargs.get("tier_name") == "tier1b":
+            raise ValueError("simulated tier1b training failure")
+        return real_fit_trees(*args, **kwargs)
 
-    monkeypatch.setattr(pipeline_mod, "fit_day_ahead_bundle", _fail_tier1b_only)
+    monkeypatch.setattr(pipeline_mod, "_fit_predict_tier_trees", _fail_tier1b_only)
     out_dir = tmp_path / "fallback_out"
     res = run_pipeline(
         step="train_eval",
@@ -904,7 +812,7 @@ def test_save_checkpoints_atomic_commits_manifest_last_and_cleans_up_on_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):
-    """Tier 0 체크포인트(6파일) 원자적 교체 시 model_manifest.json 최후 커밋, 스테이징 및 os.replace 실패 롤백을 검증합니다."""
+    """Tier 0 체크포인트(5파일) 원자적 교체 시 model_manifest.json 최후 커밋, 스테이징 및 os.replace 실패 롤백을 검증합니다."""
 
     class _DummyEncoder:
         def __init__(self, tag: str) -> None:
@@ -924,13 +832,6 @@ def test_save_checkpoints_atomic_commits_manifest_last_and_cleans_up_on_failure(
         def __init__(self, tag: str) -> None:
             self.booster_ = _DummyBooster(tag)
 
-    class _DummyDA:
-        def __init__(self, tag: str) -> None:
-            self.tag = tag
-
-        def save(self, path: Path | str) -> None:
-            Path(path).write_text(f"da:{self.tag}", encoding="utf-8")
-
     ckpt_dir = tmp_path / "atomic_out" / "checkpoints"
     paths = get_checkpoint_paths(ckpt_dir)
     manifest_payload = {"model_version": "0.2.0-atomic-test", "tiers": {}}
@@ -949,10 +850,9 @@ def test_save_checkpoints_atomic_commits_manifest_last_and_cleans_up_on_failure(
         profile_encoder=_DummyEncoder("p1"),  # type: ignore[arg-type]
         tier0_lgb=_DummyLGB("v1"),
         tier0_rf={"rf": "v1"},
-        tier0_da=_DummyDA("v1"),  # type: ignore[arg-type]
         manifest_payload=manifest_payload,
     )
-    assert len(replaced_targets) == 6
+    assert len(replaced_targets) == 5
     assert replaced_targets[-1] == "model_manifest.json"
     monkeypatch.undo()
 
@@ -961,12 +861,11 @@ def test_save_checkpoints_atomic_commits_manifest_last_and_cleans_up_on_failure(
         "profile_encoder",
         "tier0_lgbm",
         "tier0_rf",
-        "tier0_day_ahead",
         "manifest",
     ]
     orig_bytes = {k: paths[k].read_bytes() for k in existing_keys}
 
-    # 1) 스테이징 단계 실패 시 기존 6개 파일 불변 및 임시 파일 정리
+    # 1) 스테이징 단계 실패 시 기존 5개 파일 불변 및 임시 파일 정리
     class _FailingProfEncoder:
         def save_mapping(self, path: Path | str) -> None:
             raise OSError("simulated staging failure")
@@ -978,7 +877,6 @@ def test_save_checkpoints_atomic_commits_manifest_last_and_cleans_up_on_failure(
             profile_encoder=_FailingProfEncoder(),  # type: ignore[arg-type]
             tier0_lgb=_DummyLGB("v2"),
             tier0_rf={"rf": "v2"},
-            tier0_da=_DummyDA("v2"),  # type: ignore[arg-type]
             manifest_payload={"model_version": "broken"},
         )
     for k, b in orig_bytes.items():
@@ -999,7 +897,6 @@ def test_save_checkpoints_atomic_commits_manifest_last_and_cleans_up_on_failure(
             profile_encoder=_DummyEncoder("p3"),  # type: ignore[arg-type]
             tier0_lgb=_DummyLGB("v3"),
             tier0_rf={"rf": "v3"},
-            tier0_da=_DummyDA("v3"),  # type: ignore[arg-type]
             manifest_payload={"model_version": "uncommitted"},
         )
     assert paths["manifest"].read_bytes() == orig_bytes["manifest"]
@@ -1039,7 +936,6 @@ def test_run_pipeline_predict_mode_and_cli_subcommand_dispatch(
         config_dict={"project": {"seed": 77}},
         output_dir=tmp_path / "pred_out",
         days=5,
-        track="fast",
         tier="tier0",
     )
     assert pred_res["status"] == "ok"
@@ -1068,8 +964,6 @@ def test_run_pipeline_predict_mode_and_cli_subcommand_dispatch(
             "predict",
             "--days",
             "7",
-            "--track",
-            "fast",
             "--tier",
             "tier0",
             "--history-path",
@@ -1101,3 +995,5 @@ def test_run_pipeline_predict_mode_and_cli_subcommand_dispatch(
 
     with pytest.raises(SystemExit):
         main(["predict", "--end-date", "2025-01-05", "--days", "3"])
+    with pytest.raises(SystemExit):
+        main(["predict", "--track", "accurate"])

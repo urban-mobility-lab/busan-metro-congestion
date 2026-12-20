@@ -123,7 +123,7 @@ OPS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "escalate_human_issue",
             "description": (
-                "API 스펙 변경, 특정 역 0값 폭증, 장기 공백(>77일), 하드 게이트 탈락 등 "
+                "API 스펙 변경, 특정 역 0값 폭증, 장기 공백(실적 공백 728일 초과), 하드 게이트 탈락 등 "
                 "담당자 조치가 필요한 장애·경고 이슈를 발행한다."
             ),
             "parameters": {
@@ -158,7 +158,7 @@ OPS_SYSTEM_PROMPT = """당신은 부산 도시철도 1~4호선 혼잡도 예측 
    - gray_zone: Champion vs Challenger의 6개 지표, 평일/공휴일 분해 오차, 상위 오차 날짜/역을 종합 분석해 반드시 emit_promotion_decision을 1회 호출하고 publish_ops_report로 판정 근거를 기록한다.
    - auto_promote: publish_ops_report로 월간 갱신 요약 리포트를 작성한다.
    - hard_reject: 승격을 시도하지 말고 escalate_human_issue(severity="critical")로 성능 하락 원인과 조치안을 발행한다.
-   - degraded: 장기 공백(>77일) 또는 높은 Tier 0 폴백 원인을 분석해 escalate_human_issue(severity="warning")를 호출한다.
+   - degraded: 장기 공백(실적 공백 728일 초과) 또는 높은 Tier 0 폴백 원인을 분석해 escalate_human_issue(severity="warning")를 호출한다.
    - blocked: 에러 로그가 일시적 네트워크/타임아웃/5xx 오류이고 retry_eligible=true이면 request_retry_sync를 호출하고, 그 외 스키마 위반·영구 장애이면 escalate_human_issue(severity="critical")를 호출한다.
    - unexpected_error: 사전에 분류되지 않은 규격 외 예외가 발생했다. 발생 단계(stage), 예외 유형(error_type), 스택트레이스를 바탕으로 운영자가 즉시 이해할 수 있는 자연어 한국어 원인 진단·영향 범위·복구 절차를 작성하고 escalate_human_issue(severity="critical")를 호출한다.
 4. 모든 텍스트는 간결하고 명확한 한국어 Markdown으로 작성한다.

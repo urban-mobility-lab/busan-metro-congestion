@@ -15,7 +15,8 @@
 ## 아키텍처 및 도메인 불변식
 
 - 의존성 방향: `scripts/`(수집·빌더·Ablation 연구)는 `busan_metro_congestion/`을 import할 수 있지만, `busan_metro_congestion/`은 `scripts/`를 import하지 않는다.
-- 2-Track 호라이즌: `short`(<=12h, 기상 포함 25종)와 `long`(>12h, Weather-Free 17종)을 분리 유지한다. `short` 입력에 12시간 초과 리드타임이나 기상 결측의 임의 0 대치를 금지한다(리드타임 검증 준수).
+- 2-Track 호라이즌(비교 실험): `short`(<=12h, 기상 포함 25종)와 `long`(>12h, Weather-Free 17종)을 분리 유지한다. `short` 입력에 12시간 초과 리드타임이나 기상 결측의 임의 0 대치를 금지한다(리드타임 검증 준수).
+- 운영 2-Tier: 날짜 정보와 지하철 실적만 쓰고 Random Forest + LightGBM으로 구성한다. 주 모델(Tier 1b) 입력은 예측일 기준 공개된 실적만 사용해, 같은 요일 1년 전 실적은 실적 공백 364일 이하, 2년 전 실적은 728일 이하에서만 쓴다. 728일 초과 예측은 거부하고, 실적 결측·미학습 역은 Tier 0(달력+평균 프로파일)으로 예측한다.
 - Random Forest는 대용량 추론 SIMD hang 방지를 위해 scikit-learn 기본 구현 직접 사용 대신 프로젝트 래퍼(`SafeRandomForestRegressor`)를 사용한다.
 - 시계열 누출 방지·경계 격리·재현성: 무작위 셔플 분할 금지, 정규화·타깃·프로파일 인코더는 학습셋 기준 적합, 시퀀스 구성 시 역사 경계 혼합 차단 및 공백 한도 이후 미래 실적 누출 금지, 학습·실험 진입점에서 전역 시드 고정(`set_seed()`) 호출.
 

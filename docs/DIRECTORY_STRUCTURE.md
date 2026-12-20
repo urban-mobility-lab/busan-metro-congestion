@@ -41,13 +41,14 @@ busan-metro-congestion/
 │   │   ├── weather.py             # 기상청 단기예보 정제 및 결측 보정
 │   │   ├── festival.py            # 부산 축제 정보 1.5km 반경 공간 매핑
 │   │   ├── features.py            # 데이터 결합, Cyclical/Target 인코딩 및 최종 Parquet 출력
-│   │   └── gap_safe.py            # 공백기 내성(77일+YoY) 피처 빌더 및 역별 기저 프로파일 인코더
+│   │   ├── gap_safe.py            # 역별 기저 프로파일 인코더 및 실적 공백 77일 기준 과거 실적 피처(비교 실험·LSTM용)
+│   │   └── same_week.py           # 운영 주 모델 입력: 같은 요일 1년 전·2년 전 실적 및 행별 적격 마스크
 │   │
 │   ├── modeling/                  # 머신러닝/딥러닝 모델링, 평가 및 배치 추론 모듈
 │   │   ├── __init__.py
 │   │   ├── baseline.py            # Fast Track: Random Forest / LightGBM 회귀 모델 학습
-│   │   ├── day_ahead_net.py       # 2-Tier Day-Ahead 신경망 (Tier 0 Bi-LSTM, Tier 1b Seq2Seq LSTM)
-│   │   ├── ensemble.py            # Two-Track 가중치 블렌딩 앙상블 (RF + LGBM + Day-Ahead LSTM)
+│   │   ├── day_ahead_net.py       # Day-Ahead 신경망 (Bi-LSTM, Seq2Seq LSTM; 비교 실험용, 운영 미사용)
+│   │   ├── ensemble.py            # Random Forest + LightGBM 가중 결합(운영) 및 LSTM 결합(비교 실험)
 │   │   ├── metrics.py             # 논문 평가 지표 함수 (MAE, RMSE, R², Pearson r, WAPE, Peak MAE)
 │   │   ├── promotion_gate.py      # Champion vs Challenger 진단 및 3구간 승격 게이트
 │   │   └── predict.py             # 2-Tier 행별 자동 라우팅 배치 추론, 스키마 검증 및 원자적 저장

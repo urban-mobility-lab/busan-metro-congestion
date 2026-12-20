@@ -435,7 +435,7 @@
       b.className = 'badge slate'; b.textContent = '대기';
       document.getElementById(`st${n}-bar`).style.width = '0%';
     });
-    ['sub', 'kasi', 'rf', 'lgb', 'lstm', 'ens'].forEach(k => setModelState(k, 'idle', '대기'));
+    ['sub', 'kasi', 'rf', 'lgb', 'ens'].forEach(k => setModelState(k, 'idle', '대기'));
     document.getElementById('st1-status').textContent = '대기 중';
     document.getElementById('st2-status').textContent = '대기 중';
     document.getElementById('st3-status').textContent = '대기 중';
@@ -493,15 +493,15 @@
     const st2bar = document.getElementById('st2-bar');
     const st2s = document.getElementById('st2-status');
     st2.classList.add('running');
-    st2b.className = 'badge purple'; st2b.textContent = '학습 중 (0/3 완료)';
+    st2b.className = 'badge purple'; st2b.textContent = '학습 중 (0/2 완료)';
     st2bar.style.width = '4%';
     st2s.textContent = '개별 모델 순차 재학습 진행 중...';
-    agentThought.innerHTML = '<b>AI Agent 상태 (시뮬레이션):</b> 3종 개별 모델(LightGBM, RandomForest, Day-Ahead LSTM) 순차 재학습을 진행 중입니다.';
+    agentThought.innerHTML = '<b>AI Agent 상태 (시뮬레이션):</b> 2종 개별 모델(LightGBM, RandomForest) 순차 재학습을 진행 중입니다.';
     appendLog('[GPU]', 'artifacts/.gpu.lock 획득 · Ollama 모델 VRAM 언로드 (keep_alive=0)', 'log-agent');
     await wait(6000);
 
     setModelState('lgb', 'running', '학습 중...');
-    appendLog('[LGBM]', '77일 공백 내성 시계열 분할 완료 (Tier 0 / Tier 1b)', 'log-agent');
+    appendLog('[LGBM]', '시계열 분할 완료 (Tier 0 달력·평균 / Tier 1b 같은 요일 1년 전 실적)', 'log-agent');
     await wait(16000);
     st2bar.style.width = '8%';
     appendLog('[LGBM]', 'LightGBM 학습 시작 (Optuna 최적 하이퍼파라미터)...', 'log-agent');
@@ -518,7 +518,7 @@
     appendLog('[LGBM]', 'LightGBM 학습 완료', 'log-ok');
     setModelState('lgb', 'done', '학습 완료');
     st2bar.style.width = '28%';
-    st2b.textContent = '학습 중 (1/3 완료)';
+    st2b.textContent = '학습 중 (1/2 완료)';
 
     setModelState('rf', 'running', '학습 중...');
     appendLog('[RF]', 'SafeRandomForestRegressor 학습 시작...', 'log-agent');
@@ -534,29 +534,8 @@
     await wait(24000);
     appendLog('[RF]', 'RandomForest 학습·검증 완료', 'log-ok');
     setModelState('rf', 'done', '학습 완료');
-    st2bar.style.width = '55%';
-    st2b.textContent = '학습 중 (2/3 완료)';
-
-    setModelState('lstm', 'running', '학습 중...');
-    appendLog('[LSTM]', 'Day-Ahead LSTM 시퀀스 구성 (역사 경계 격리)...', 'log-agent');
-    await wait(35000);
-    st2bar.style.width = '61%';
-    appendLog('[LSTM]', 'Epoch [1/7]...', 'log-agent');
-    await wait(38000);
-    st2bar.style.width = '67%';
-    appendLog('[LSTM]', 'Epoch [3/7]...', 'log-agent');
-    await wait(40000);
-    st2bar.style.width = '73%';
-    appendLog('[LSTM]', 'Epoch [5/7]...', 'log-agent');
-    await wait(42000);
-    st2bar.style.width = '79%';
-    appendLog('[LSTM]', 'Epoch [6/7]...', 'log-agent');
-    await wait(42000);
-    st2bar.style.width = '84%';
-    appendLog('[LSTM]', 'Epoch [7/7] 학습 완료', 'log-ok');
-    setModelState('lstm', 'done', '학습 완료');
     st2bar.style.width = '86%';
-    st2b.textContent = '앙상블 검증 중 (3/3)';
+    st2b.textContent = '앙상블 검증 중 (2/2)';
 
     setModelState('ens', 'running', '검증 중...');
     appendLog('[VALID]', `앙상블 가중치 최적화 및 운영 Champion(${champion}) 대비 승격 게이트 진단 중...`, 'log-agent');
@@ -582,7 +561,7 @@
     st3bar.style.width = '45%';
     st3s.textContent = '확정 모델 기반 사전 예측 생성 흐름 재현 중...';
     agentThought.innerHTML = '<b>AI Agent 상태 (시뮬레이션):</b> 확정된 운영 모델로 사전 예측을 갱신하는 흐름을 재현합니다.';
-    appendLog('$', 'uv run python scripts/run_ops_pipeline.py --json-summary batch-predict --days 14 --track accurate --tier auto', 'log-cmd');
+    appendLog('$', 'uv run python scripts/run_ops_pipeline.py --json-summary batch-predict --tier auto', 'log-cmd');
     await wait(900);
 
     st3bar.style.width = '100%';

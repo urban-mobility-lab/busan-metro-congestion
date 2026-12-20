@@ -19,9 +19,8 @@ import pytest
 
 import busan_metro_congestion.modeling.predict as predict_mod
 import busan_metro_congestion.preprocess.features as features_mod
-from busan_metro_congestion.config import DEVICE, REFERENCE_DATA_DIR, SAMPLES_DIR
+from busan_metro_congestion.config import REFERENCE_DATA_DIR, SAMPLES_DIR
 from busan_metro_congestion.modeling.baseline import SafeRandomForestRegressor
-from busan_metro_congestion.modeling.day_ahead_net import predict_day_ahead_bundle
 from busan_metro_congestion.modeling.ensemble import blend_fast_track
 from busan_metro_congestion.modeling.predict import (
     OPERATIONAL_FEATURE_SET,
@@ -38,11 +37,14 @@ from busan_metro_congestion.modeling.predict import (
     validate_predictions_df,
 )
 from busan_metro_congestion.preprocess.gap_safe import (
-    GAP_DAYS,
+    TARGET_COL,
     TIER0_FEATURES,
-    TIER1B_FEATURES,
     StationProfileEncoder,
-    attach_inference_gap_safe_features,
+)
+from busan_metro_congestion.preprocess.same_week import (
+    MAIN_TIER_FEATURES,
+    MAX_HISTORY_GAP_DAYS,
+    attach_inference_same_week_features,
 )
 from busan_metro_congestion.preprocess.subway import StationTargetEncoder
 from busan_metro_congestion.run_pipeline import run_pipeline
@@ -50,10 +52,10 @@ from tests.test_gap_safe_models import make_synthetic_operational_df
 from tests.test_run_pipeline import FAST_TEST_CONFIG
 
 
-def _make_synthetic_calendar_df() -> pl.DataFrame:
-    """2023-01-01 ~ 2025-12-31 합성 달력 마스터 DataFrame을 생성합니다."""
+def _make_synthetic_calendar_df(n_days: int = 1096) -> pl.DataFrame:
+    """2023-01-01부터 n_days일(기본 2025-12-31까지) 합성 달력 마스터 DataFrame을 생성합니다."""
     cal_rows = []
-    for off in range(1096):
+    for off in range(n_days):
         d = date(2023, 1, 1) + timedelta(days=off)
         wd = d.weekday()
         cal_rows.append(
@@ -112,8 +114,8 @@ def trained_2tier_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
     stn_trained_path = root / "station_master_trained_only.parquet"
     stn_master.filter(pl.col("station_id") != 999).write_parquet(stn_trained_path)
 
-    # 달력 마스터: 2023-01-01 ~ 2025-12-31
-    cal_df = _make_synthetic_calendar_df()
+    # 달력 마스터: 2023-01-01 ~ 2026-12-31 (마지막 실적일 2024-10-01 + 728일을 덮음)
+    cal_df = _make_synthetic_calendar_df(n_days=1461)
     cal_path = root / "calendar_master.parquet"
     cal_df.write_parquet(cal_path)
 
@@ -298,22 +300,21 @@ def test_resolve_prediction_date_range_boundaries():
         )
 
 
-def test_auto_tier_routing_and_ensemble_numerical_accuracy(
+def test_auto_tier_routing_two_year_switch_and_ensemble_numerical_accuracy(
     trained_2tier_env: dict[str, Any], tmp_path: Path
 ):
-    """tier='auto'의 행별 라우팅 카운트, 앙상블 블렌딩 수치 정확성 및 track='fast' 자동 라우팅을 검증합니다."""
+    """tier='auto'의 행별 라우팅, 1년 전 -> 2년 전 실적 전환 경계, 결합 예측 수치 정확성과 멱등성을 검증합니다."""
     max_actual: date = trained_2tier_env["max_actual_date"]
-    # max_actual + 76일(적격), +77일(적격 경계), +78일(초과) -> 총 3일 × 3역 × 24h = 216행
-    # 적격: 역 101, 102 × 2일 × 24h = 96행 -> Tier 1b
-    # 폴백: 역 999(72행) + 역 101, 102 78일째(48행) = 120행 -> Tier 0
-    start_d = max_actual + timedelta(days=GAP_DAYS - 1)
+    # 실적 공백 363·364일(1년 전 실적), 365일(2년 전 실적) -> 3일 × 3역 × 24h = 216행
+    # Tier 1b: 역 101, 102 × 3일 × 24h = 144행 (그중 공백 365일 48행은 2년 전 실적 사용)
+    # Tier 0: 미학습 역 999 × 3일 × 24h = 72행
+    start_d = max_actual + timedelta(days=363)
     manifest_out = tmp_path / "inference_manifest.json"
     out_parquet = tmp_path / "predictions.parquet"
 
     res = run_batch_inference(
         start_date=start_d,
         days=3,
-        track="accurate",
         tier="auto",
         checkpoint_dir=trained_2tier_env["ckpt_dir"],
         output_path=out_parquet,
@@ -326,23 +327,25 @@ def test_auto_tier_routing_and_ensemble_numerical_accuracy(
     assert res["status"] == "ok"
     assert res["feature_set"] == OPERATIONAL_FEATURE_SET
     assert res["row_count"] == 216
-    assert res["tier1b_rows"] == 96
-    assert res["tier0_fallback_rows"] == 120
-    assert res["fallback_ratio"] == pytest.approx(120 / 216, abs=1e-4)
+    assert res["tier1b_rows"] == 144
+    assert res["tier1b_two_year_rows"] == 48
+    assert res["tier0_fallback_rows"] == 72
+    assert res["fallback_ratio"] == pytest.approx(72 / 216, abs=1e-4)
     assert res["max_actual_date"] == max_actual.isoformat()
-    assert res["max_gap_days"] == GAP_DAYS + 1
+    assert res["max_gap_days"] == 365
+    assert res["gap_days_limit"] == MAX_HISTORY_GAP_DAYS
+    assert "track" not in res
 
     saved_df = pl.read_parquet(out_parquet)
     assert saved_df.columns == PREDICTION_COLUMNS
     assert dict(saved_df.schema) == PREDICTION_SCHEMA
     validate_predictions_df(saved_df)
-    assert json.loads(manifest_out.read_text(encoding="utf-8"))["tier1b_rows"] == 96
+    assert json.loads(manifest_out.read_text(encoding="utf-8"))["tier1b_rows"] == 144
 
     # 동일 인자 2회 실행 멱등성(결정론적 예측 일치) 검증
     res_repeat = run_batch_inference(
         start_date=start_d,
         days=3,
-        track="accurate",
         tier="auto",
         checkpoint_dir=trained_2tier_env["ckpt_dir"],
         output_path=tmp_path / "predictions_repeat.parquet",
@@ -355,13 +358,10 @@ def test_auto_tier_routing_and_ensemble_numerical_accuracy(
         res_repeat["predictions"]["predicted_passengers"].to_numpy(),
     )
 
-    # 행별 라우팅 및 Accurate-Track / Fast-Track 블렌딩 수식(RF + LGB + DayAhead) 독립 재계산 1:1 정합성 검증
-    artifacts = load_inference_artifacts(
-        checkpoint_dir=trained_2tier_env["ckpt_dir"], track="accurate"
-    )
+    # 입력값 독립 대조: 공백 364일 이하는 D-364·D-371, 365일은 D-728·D-735 실적이 주 모델 입력 자리에 들어간다
+    artifacts = load_inference_artifacts(checkpoint_dir=trained_2tier_env["ckpt_dir"])
     assert artifacts.tier1b is not None
-    assert artifacts.tier1b.day_ahead_bundle is not None
-    assert artifacts.tier0.day_ahead_bundle is not None
+    assert artifacts.max_gap_days == MAX_HISTORY_GAP_DAYS
     history_df = pl.read_parquet(trained_2tier_env["history_path"])
     grid = build_future_features(
         start_date=start_d,
@@ -371,20 +371,34 @@ def test_auto_tier_routing_and_ensemble_numerical_accuracy(
         station_master_path=trained_2tier_env["station_master_path"],
         calendar_master_path=trained_2tier_env["calendar_master_path"],
     )
-    enriched, _ = attach_inference_gap_safe_features(
-        grid,
-        history_df,
-        trained_station_ids=set(artifacts.tier1b.day_ahead_bundle.station_ids),
-        gap_days=artifacts.gap_days,
+    enriched, reported_max = attach_inference_same_week_features(
+        grid, history_df, trained_station_ids={101, 102}
     )
-    t1_rows = enriched.filter(pl.col("_tier1b_eligible"))
-    t0_rows = enriched.filter(~pl.col("_tier1b_eligible"))
+    assert reported_max == max_actual
+    actual = history_df.select(
+        "station_id",
+        pl.col("date").alias("_src_date"),
+        pl.col("hour").cast(pl.Int8).alias("target_hour"),
+        pl.col(TARGET_COL).cast(pl.Float32).alias("_src_val"),
+    )
+    checked = 0
+    for years, gap in ((1, 363), (1, 364), (2, 365)):
+        rows = enriched.filter(
+            (pl.col("_gap_days") == gap) & pl.col("station_id").is_in([101, 102])
+        )
+        assert rows["_history_years"].unique().to_list() == [years]
+        for col, back in (("lag_364d", 364 * years), ("lag_371d", 364 * years + 7)):
+            joined = rows.with_columns(
+                (pl.col("target_date") - pl.duration(days=back)).alias("_src_date")
+            ).join(actual, on=["station_id", "_src_date", "target_hour"], how="left")
+            np.testing.assert_allclose(
+                joined[col].to_numpy(), joined["_src_val"].to_numpy(), rtol=1e-6
+            )
+            checked += len(joined)
+    assert checked == 2 * 3 * 48
 
-    def _recompute_tier_preds(
-        tier_models: Any,
-        rows_df: pl.DataFrame,
-        hist_df: pl.DataFrame | None,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    # 결합 예측 수식(RF·LGB 가중 결합) 독립 재계산 1:1 정합성
+    def _recompute(tier_models: Any, rows_df: pl.DataFrame) -> np.ndarray:
         X = np.ascontiguousarray(
             rows_df.select(tier_models.selected_features).to_numpy(), dtype=np.float32
         )
@@ -394,49 +408,32 @@ def test_auto_tier_routing_and_ensemble_numerical_accuracy(
         p_lgb = np.clip(
             np.asarray(tier_models.lgbm_booster.predict(X), dtype=np.float64), 0.0, None
         )
-        p_fast = np.clip(
+        return np.clip(
             blend_fast_track(
                 p_rf,
                 p_lgb,
-                w_rf=tier_models.fast_weights["w_rf"],
-                w_lgb=tier_models.fast_weights["w_lgb"],
+                w_rf=tier_models.weights["w_rf"],
+                w_lgb=tier_models.weights["w_lgb"],
             ),
             0.0,
             None,
-        )
-        p_nn = predict_day_ahead_bundle(
-            tier_models.day_ahead_bundle,
-            rows_df,
-            history_df=hist_df,
-            date_col="target_date",
-            hour_col="target_hour",
-            device=DEVICE,
-        )
-        p_acc = np.clip(
-            tier_models.accurate_weights["w_fast"] * p_fast
-            + tier_models.accurate_weights["w_nn"] * p_nn,
-            0.0,
-            None,
-        )
-        return p_fast.astype(np.float32), p_acc.astype(np.float32)
+        ).astype(np.float32)
 
-    exp_fast_t1, exp_acc_t1 = _recompute_tier_preds(
-        artifacts.tier1b, t1_rows, history_df
-    )
-    exp_fast_t0, exp_acc_t0 = _recompute_tier_preds(artifacts.tier0, t0_rows, None)
-    expected_acc_df = pl.concat(
+    t1_rows = enriched.filter(pl.col("_tier1b_eligible"))
+    t0_rows = enriched.filter(~pl.col("_tier1b_eligible"))
+    assert len(t1_rows) == 144 and set(t0_rows["station_id"].to_list()) == {999}
+    expected_df = pl.concat(
         [
             t1_rows.select(["station_id", "target_date", "target_hour"]).with_columns(
-                pl.Series("_expected", exp_acc_t1, dtype=pl.Float32)
+                pl.Series("_expected", _recompute(artifacts.tier1b, t1_rows))
             ),
             t0_rows.select(["station_id", "target_date", "target_hour"]).with_columns(
-                pl.Series("_expected", exp_acc_t0, dtype=pl.Float32)
+                pl.Series("_expected", _recompute(artifacts.tier0, t0_rows))
             ),
         ]
-    ).sort(["station_id", "target_date", "target_hour"])
-
+    )
     joined = saved_df.join(
-        expected_acc_df, on=["station_id", "target_date", "target_hour"], how="inner"
+        expected_df, on=["station_id", "target_date", "target_hour"], how="inner"
     )
     assert len(joined) == len(saved_df)
     np.testing.assert_allclose(
@@ -446,45 +443,7 @@ def test_auto_tier_routing_and_ensemble_numerical_accuracy(
         atol=1e-4,
     )
 
-    # track='fast' + tier='auto' 조합 및 Tier 1b·Tier 0 전체 행 Fast-Track 수식 직접 대조
-    res_fast = run_batch_inference(
-        start_date=start_d,
-        days=3,
-        track="fast",
-        tier="auto",
-        checkpoint_dir=trained_2tier_env["ckpt_dir"],
-        output_path=tmp_path / "predictions_fast_auto.parquet",
-        history_path=trained_2tier_env["history_path"],
-        station_master_path=trained_2tier_env["station_master_path"],
-        calendar_master_path=trained_2tier_env["calendar_master_path"],
-    )
-    assert res_fast["tier1b_rows"] == 96
-    assert res_fast["tier0_fallback_rows"] == 120
-
-    expected_fast_df = pl.concat(
-        [
-            t1_rows.select(["station_id", "target_date", "target_hour"]).with_columns(
-                pl.Series("_exp_fast", exp_fast_t1, dtype=pl.Float32)
-            ),
-            t0_rows.select(["station_id", "target_date", "target_hour"]).with_columns(
-                pl.Series("_exp_fast", exp_fast_t0, dtype=pl.Float32)
-            ),
-        ]
-    ).sort(["station_id", "target_date", "target_hour"])
-    fast_check = res_fast["predictions"].join(
-        expected_fast_df,
-        on=["station_id", "target_date", "target_hour"],
-        how="inner",
-    )
-    assert len(fast_check) == 216
-    np.testing.assert_allclose(
-        fast_check["predicted_passengers"].to_numpy(),
-        fast_check["_exp_fast"].to_numpy(),
-        rtol=1e-5,
-        atol=1e-4,
-    )
-
-    # 미학습 역(999)이 history_df에 존재하더라도 track='accurate'와 track='fast' 모두 동일하게 Tier 0 폴백 라우팅
+    # 미학습 역(999)이 history_df에 존재하더라도 Tier 0 폴백 라우팅
     hist_with_unseen = pl.concat(
         [
             history_df,
@@ -493,32 +452,115 @@ def test_auto_tier_routing_and_ensemble_numerical_accuracy(
     )
     hist_with_unseen_path = tmp_path / "history_with_unseen_999.parquet"
     hist_with_unseen.write_parquet(hist_with_unseen_path)
+    res_unseen = run_batch_inference(
+        start_date=start_d,
+        days=3,
+        tier="auto",
+        checkpoint_dir=trained_2tier_env["ckpt_dir"],
+        output_path=tmp_path / "pred_unseen_in_hist.parquet",
+        history_path=hist_with_unseen_path,
+        station_master_path=trained_2tier_env["station_master_path"],
+        calendar_master_path=trained_2tier_env["calendar_master_path"],
+    )
+    assert res_unseen["tier1b_rows"] == 144
+    assert res_unseen["tier0_fallback_rows"] == 72
 
-    res_acc_unseen = run_batch_inference(
-        start_date=start_d,
-        days=3,
-        track="accurate",
+
+def test_default_range_gap_limit_and_missing_history_routing(
+    trained_2tier_env: dict[str, Any], tmp_path: Path
+):
+    """기본 예측 종료일(마지막 실적일 + 728일, 달력 말일 이내), 728일 상한 거부, 실적 결측 행 Tier 0 폴백을 검증합니다."""
+    max_actual: date = trained_2tier_env["max_actual_date"]
+    limit_day = max_actual + timedelta(days=MAX_HISTORY_GAP_DAYS)
+    common = {
+        "checkpoint_dir": trained_2tier_env["ckpt_dir"],
+        "history_path": trained_2tier_env["history_path"],
+        "station_master_path": trained_2tier_env["station_master_trained_path"],
+        "calendar_master_path": trained_2tier_env["calendar_master_path"],
+    }
+
+    # 1) 종료일 미지정: 오늘 ~ 마지막 실적일 + 728일
+    today = limit_day - timedelta(days=4)
+    res_default = run_batch_inference(
         tier="auto",
-        checkpoint_dir=trained_2tier_env["ckpt_dir"],
-        output_path=tmp_path / "pred_acc_unseen_in_hist.parquet",
-        history_path=hist_with_unseen_path,
-        station_master_path=trained_2tier_env["station_master_path"],
-        calendar_master_path=trained_2tier_env["calendar_master_path"],
+        output_path=tmp_path / "pred_default.parquet",
+        reference_today=today,
+        **common,
     )
-    res_fast_unseen = run_batch_inference(
-        start_date=start_d,
-        days=3,
-        track="fast",
+    assert res_default["start_date"] == today.isoformat()
+    assert res_default["end_date"] == limit_day.isoformat()
+    assert res_default["max_gap_days"] == MAX_HISTORY_GAP_DAYS
+    assert res_default["row_count"] == 5 * 2 * 24
+    assert res_default["tier1b_rows"] == res_default["tier1b_two_year_rows"] == 240
+
+    # 달력 마스터가 더 일찍 끝나면 달력 말일까지만 예측
+    short_cal = tmp_path / "calendar_short.parquet"
+    pl.read_parquet(trained_2tier_env["calendar_master_path"]).filter(
+        pl.col("date") <= limit_day - timedelta(days=2)
+    ).write_parquet(short_cal)
+    res_short_cal = run_batch_inference(
         tier="auto",
-        checkpoint_dir=trained_2tier_env["ckpt_dir"],
-        output_path=tmp_path / "pred_fast_unseen_in_hist.parquet",
-        history_path=hist_with_unseen_path,
-        station_master_path=trained_2tier_env["station_master_path"],
-        calendar_master_path=trained_2tier_env["calendar_master_path"],
+        output_path=tmp_path / "pred_short_cal.parquet",
+        reference_today=today,
+        **{**common, "calendar_master_path": short_cal},
     )
-    assert res_acc_unseen["tier1b_rows"] == 96
-    assert res_fast_unseen["tier1b_rows"] == 96
-    assert res_fast_unseen["tier0_fallback_rows"] == 120
+    assert res_short_cal["end_date"] == (limit_day - timedelta(days=2)).isoformat()
+
+    # 2) 728일을 넘는 종료일은 tier='auto'·'tier1b' 모두 거부, tier='tier0'은 허용
+    for tier in ("auto", "tier1b"):
+        with pytest.raises(ValueError, match="최대 예측일"):
+            run_batch_inference(
+                start_date=limit_day - timedelta(days=1),
+                days=3,
+                tier=tier,
+                output_path=tmp_path / f"pred_over_{tier}.parquet",
+                **common,
+            )
+    res_t0_far = run_batch_inference(
+        start_date=limit_day + timedelta(days=30),
+        days=1,
+        tier="tier0",
+        output_path=tmp_path / "pred_t0_far.parquet",
+        **{**common, "history_path": None},
+    )
+    assert res_t0_far["tier0_fallback_rows"] == res_t0_far["row_count"] == 2 * 24
+
+    # 실적이 728일보다 오래되어 오늘조차 예측할 수 없으면 기본 기간 산정 실패
+    with pytest.raises(ValueError, match="실적 동기화"):
+        run_batch_inference(
+            tier="auto",
+            output_path=tmp_path / "pred_stale.parquet",
+            reference_today=limit_day + timedelta(days=1),
+            **common,
+        )
+
+    # 3) 같은 요일 실적 결측(역 101의 D-364 하루 삭제): auto는 그 날 역 101만 Tier 0, tier1b 강제는 거부
+    target_day = max_actual + timedelta(days=100)
+    hist_hole = pl.read_parquet(trained_2tier_env["history_path"]).filter(
+        ~(
+            (pl.col("station_id") == 101)
+            & (pl.col("date") == target_day - timedelta(days=364))
+        )
+    )
+    hole_path = tmp_path / "history_hole.parquet"
+    hist_hole.write_parquet(hole_path)
+    res_hole = run_batch_inference(
+        start_date=target_day,
+        days=2,
+        tier="auto",
+        output_path=tmp_path / "pred_hole.parquet",
+        **{**common, "history_path": hole_path},
+    )
+    assert res_hole["tier0_fallback_rows"] == 24
+    assert res_hole["tier1b_rows"] == 2 * 2 * 24 - 24
+    with pytest.raises(ValueError, match="강제 추론 불가"):
+        run_batch_inference(
+            start_date=target_day,
+            days=1,
+            tier="tier1b",
+            output_path=tmp_path / "pred_hole_forced.parquet",
+            **{**common, "history_path": hole_path},
+        )
 
 
 def test_tier0_tier1b_success_and_auto_fallbacks(
@@ -529,11 +571,10 @@ def test_tier0_tier1b_success_and_auto_fallbacks(
     """tier='tier0', tier='tier1b' 성공, 실적/모델 부재 시 tier='auto' 폴백 및 명시 실패 경로를 검증합니다."""
     max_actual: date = trained_2tier_env["max_actual_date"]
 
-    # 1) tier='tier0' + track='fast' 실적 없이 정상 추론
+    # 1) tier='tier0' 실적 없이 정상 추론
     res_t0 = run_batch_inference(
         start_date="2024-11-01",
         days=2,
-        track="fast",
         tier="tier0",
         checkpoint_dir=trained_2tier_env["ckpt_dir"],
         output_path=tmp_path / "pred_tier0_fast.parquet",
@@ -550,7 +591,6 @@ def test_tier0_tier1b_success_and_auto_fallbacks(
     res_t1 = run_batch_inference(
         start_date=max_actual + timedelta(days=10),
         days=2,
-        track="accurate",
         tier="tier1b",
         checkpoint_dir=trained_2tier_env["ckpt_dir"],
         output_path=tmp_path / "pred_tier1b_ok.parquet",
@@ -570,7 +610,6 @@ def test_tier0_tier1b_success_and_auto_fallbacks(
     res_auto_no_hist = run_batch_inference(
         start_date="2024-11-01",
         days=1,
-        track="fast",
         tier="auto",
         checkpoint_dir=trained_2tier_env["ckpt_dir"],
         output_path=tmp_path / "pred_auto_no_hist.parquet",
@@ -604,7 +643,6 @@ def test_tier0_tier1b_success_and_auto_fallbacks(
     res_auto_t0_ckpt = run_batch_inference(
         start_date=max_actual + timedelta(days=10),
         days=1,
-        track="fast",
         tier="auto",
         checkpoint_dir=t0_only_ckpt,
         output_path=tmp_path / "pred_auto_t0_ckpt.parquet",
@@ -627,8 +665,7 @@ def test_tier0_tier1b_success_and_auto_fallbacks(
             calendar_master_path=trained_2tier_env["calendar_master_path"],
         )
 
-    # 5) 명시적 history_path 누락(FileNotFoundError), 비적격 행(미관측 역 / 공백 > 77일) 강제 tier1b(ValueError),
-    #    tier='auto'에서 use_tier1b=True이나 적격 행 0건(전원 공백 초과) 폴백, 잘못된 tier(ValueError)
+    # 5) 명시적 history_path 누락(FileNotFoundError), 미관측 역 포함 강제 tier1b(ValueError), 잘못된 tier(ValueError)
     with pytest.raises(FileNotFoundError, match="과거 실적"):
         run_batch_inference(
             start_date="2024-07-01",
@@ -653,36 +690,6 @@ def test_tier0_tier1b_success_and_auto_fallbacks(
             calendar_master_path=trained_2tier_env["calendar_master_path"],
         )
 
-    # 학습된 역(101, 102)만 있어도 공백 한도(77일) 초과 날짜는 tier='tier1b' 강제 실패
-    with pytest.raises(ValueError, match="강제 추론 불가"):
-        run_batch_inference(
-            start_date=max_actual + timedelta(days=GAP_DAYS + 1),
-            days=1,
-            tier="tier1b",
-            checkpoint_dir=trained_2tier_env["ckpt_dir"],
-            output_path=tmp_path / "out_over_gap.parquet",
-            history_path=trained_2tier_env["history_path"],
-            station_master_path=trained_2tier_env["station_master_trained_path"],
-            calendar_master_path=trained_2tier_env["calendar_master_path"],
-        )
-
-    # use_tier1b=True이나 전원 공백 초과(적격 행 0건) 시 tier='auto'는 Tier 0 단독 폴백 성공
-    res_auto_all_over_gap = run_batch_inference(
-        start_date=max_actual + timedelta(days=GAP_DAYS + 10),
-        days=1,
-        track="fast",
-        tier="auto",
-        checkpoint_dir=trained_2tier_env["ckpt_dir"],
-        output_path=tmp_path / "pred_auto_all_over_gap.parquet",
-        history_path=trained_2tier_env["history_path"],
-        station_master_path=trained_2tier_env["station_master_trained_path"],
-        calendar_master_path=trained_2tier_env["calendar_master_path"],
-    )
-    assert res_auto_all_over_gap["tier1b_rows"] == 0
-    assert res_auto_all_over_gap["tier0_fallback_rows"] == 2 * 24
-    assert res_auto_all_over_gap["fallback_ratio"] == 1.0
-    validate_predictions_df(res_auto_all_over_gap["predictions"])
-
     with pytest.raises(ValueError, match="지원하지 않는 추론 티어"):
         run_batch_inference(
             start_date="2024-07-01",
@@ -701,46 +708,34 @@ def test_tier0_tier1b_success_and_auto_fallbacks(
         "profile_encoder",
         "tier0_lgbm",
         "tier0_rf",
-        "tier0_day_ahead",
         "tier1b_lgbm",
         "tier1b_rf",
-        "tier1b_day_ahead",
     ],
 )
 def test_load_inference_artifacts_missing_each_file_raises_file_not_found(
     trained_2tier_env: dict[str, Any], tmp_path: Path, missing_key: str
 ):
-    """9개 필수 체크포인트 중 어느 하나라도 누락되면 폴백 없이 FileNotFoundError가 발생합니다."""
+    """7개 필수 체크포인트 중 어느 하나라도 누락되면 폴백 없이 FileNotFoundError가 발생합니다."""
     ckpt_copy = tmp_path / f"ckpt_missing_{missing_key}"
     shutil.copytree(trained_2tier_env["ckpt_dir"], ckpt_copy)
     paths = get_checkpoint_paths(ckpt_copy)
     paths[missing_key].unlink()
 
     with pytest.raises(FileNotFoundError):
-        load_inference_artifacts(checkpoint_dir=ckpt_copy, track="accurate")
+        load_inference_artifacts(checkpoint_dir=ckpt_copy)
 
 
-def test_load_inference_artifacts_fast_track_and_contract_validation(
+def test_load_inference_artifacts_contract_validation(
     trained_2tier_env: dict[str, Any], tmp_path: Path
 ):
-    """fast 트랙의 신경망 파일 면제, 매니페스트 계약·가중치·모델 피처 차원 불일치 거부를 검증합니다."""
-    # 1) 잘못된 track 거부
-    with pytest.raises(ValueError, match="지원하지 않는 추론 트랙"):
-        load_inference_artifacts(
-            checkpoint_dir=trained_2tier_env["ckpt_dir"], track="ultra"
-        )
-
-    # 2) track='fast'는 day_ahead.pt 파일이 없어도 정상 로드
-    fast_ckpt = tmp_path / "ckpt_fast_no_da"
-    shutil.copytree(trained_2tier_env["ckpt_dir"], fast_ckpt)
-    fast_paths = get_checkpoint_paths(fast_ckpt)
-    fast_paths["tier0_day_ahead"].unlink()
-    fast_paths["tier1b_day_ahead"].unlink()
-    loaded_fast = load_inference_artifacts(checkpoint_dir=fast_ckpt, track="fast")
-    assert loaded_fast.tier0.day_ahead_bundle is None
-    assert (
-        loaded_fast.tier1b is not None and loaded_fast.tier1b.day_ahead_bundle is None
-    )
+    """신경망 파일 없는 트리 전용 체크포인트 로드, 매니페스트 계약·공백 한도·가중치·모델 피처 차원 불일치 거부를 검증합니다."""
+    # 1) 체크포인트는 Random Forest·LightGBM·인코더·매니페스트만으로 구성된다
+    loaded = load_inference_artifacts(checkpoint_dir=trained_2tier_env["ckpt_dir"])
+    assert loaded.tier1b is not None
+    assert loaded.tier1b.selected_features == MAIN_TIER_FEATURES
+    assert loaded.tier0.selected_features == TIER0_FEATURES
+    active_dir = get_checkpoint_paths(trained_2tier_env["ckpt_dir"])["manifest"].parent
+    assert not any(p.suffix == ".pt" for p in active_dir.iterdir())
 
     def _clone_and_mutate_manifest(name: str, mutator: Any) -> Path:
         d = tmp_path / name
@@ -756,19 +751,19 @@ def test_load_inference_artifacts_fast_track_and_contract_validation(
         "bad_fs", lambda m: m.__setitem__("feature_set", "legacy_set")
     )
     with pytest.raises(ValueError, match="피처셋"):
-        load_inference_artifacts(bad_fs, track="fast")
+        load_inference_artifacts(bad_fs)
 
     bad_ver = _clone_and_mutate_manifest(
         "bad_ver", lambda m: m.__setitem__("model_version", "  ")
     )
     with pytest.raises(ValueError, match="model_version"):
-        load_inference_artifacts(bad_ver, track="fast")
+        load_inference_artifacts(bad_ver)
 
     bad_t0 = _clone_and_mutate_manifest(
         "bad_t0", lambda m: m["tiers"]["tier0"].__setitem__("available", False)
     )
     with pytest.raises(ValueError, match="'tier0'"):
-        load_inference_artifacts(bad_t0, track="fast")
+        load_inference_artifacts(bad_t0)
 
     bad_cols = _clone_and_mutate_manifest(
         "bad_cols",
@@ -777,42 +772,50 @@ def test_load_inference_artifacts_fast_track_and_contract_validation(
         ),
     )
     with pytest.raises(ValueError, match="피처 구성"):
-        load_inference_artifacts(bad_cols, track="fast")
+        load_inference_artifacts(bad_cols)
 
     bad_t1_cols = _clone_and_mutate_manifest(
         "bad_t1_cols",
         lambda m: m["tiers"]["tier1b"].__setitem__(
-            "selected_features", TIER1B_FEATURES[:-1]
+            "selected_features", MAIN_TIER_FEATURES[:-1]
         ),
     )
     with pytest.raises(ValueError, match="tier1b"):
-        load_inference_artifacts(bad_t1_cols, track="fast")
+        load_inference_artifacts(bad_t1_cols)
+
+    # 실적 공백 한도 위반 (누락 / 0 / 2년 초과 / 문자열)
+    for idx, bad_gap in enumerate((None, 0, MAX_HISTORY_GAP_DAYS + 1, "728")):
+        bad_gap_dir = _clone_and_mutate_manifest(
+            f"bad_gap_{idx}", lambda m, v=bad_gap: m.__setitem__("max_gap_days", v)
+        )
+        with pytest.raises(ValueError, match="max_gap_days"):
+            load_inference_artifacts(bad_gap_dir)
 
     # 4) 앙상블 가중치 위반 (누락 / 음수 / 합 != 1.0)
     bad_w_missing = _clone_and_mutate_manifest(
         "bad_w_missing",
-        lambda m: m["tiers"]["tier0"]["weights"]["fast_track"].pop("w_rf"),
+        lambda m: m["tiers"]["tier0"]["weights"].pop("w_rf"),
     )
     with pytest.raises(ValueError, match="누락"):
-        load_inference_artifacts(bad_w_missing, track="fast")
+        load_inference_artifacts(bad_w_missing)
 
     bad_w_neg = _clone_and_mutate_manifest(
         "bad_w_neg",
-        lambda m: m["tiers"]["tier0"]["weights"].__setitem__(
-            "fast_track", {"w_rf": -0.2, "w_lgb": 1.2}
+        lambda m: m["tiers"]["tier0"].__setitem__(
+            "weights", {"w_rf": -0.2, "w_lgb": 1.2}
         ),
     )
     with pytest.raises(ValueError, match="유효하지 않은"):
-        load_inference_artifacts(bad_w_neg, track="fast")
+        load_inference_artifacts(bad_w_neg)
 
     bad_w_sum = _clone_and_mutate_manifest(
         "bad_w_sum",
-        lambda m: m["tiers"]["tier0"]["weights"].__setitem__(
-            "accurate_track", {"w_fast": 0.7, "w_nn": 0.7}
+        lambda m: m["tiers"]["tier0"].__setitem__(
+            "weights", {"w_rf": 0.7, "w_lgb": 0.7}
         ),
     )
     with pytest.raises(ValueError, match="합은 1.0"):
-        load_inference_artifacts(bad_w_sum, track="fast")
+        load_inference_artifacts(bad_w_sum)
 
     # 5) 모델 피처 차원 불일치 (LGBM num_feature / RF n_features_in_)
     rng = np.random.default_rng(0)
@@ -824,7 +827,7 @@ def test_load_inference_artifacts_fast_track_and_contract_validation(
     wrong_lgb = lgb.LGBMRegressor(n_estimators=5, verbose=-1).fit(X_wrong, y_wrong)
     wrong_lgb.booster_.save_model(str(get_checkpoint_paths(bad_lgb_dir)["tier0_lgbm"]))
     with pytest.raises(ValueError, match="LightGBM 피처 수"):
-        load_inference_artifacts(bad_lgb_dir, track="fast")
+        load_inference_artifacts(bad_lgb_dir)
 
     bad_rf_dir = tmp_path / "bad_rf_dim"
     shutil.copytree(trained_2tier_env["ckpt_dir"], bad_rf_dir)
@@ -833,7 +836,7 @@ def test_load_inference_artifacts_fast_track_and_contract_validation(
     )
     joblib.dump(wrong_rf, get_checkpoint_paths(bad_rf_dir)["tier0_rf"])
     with pytest.raises(ValueError, match="Random Forest 피처 수"):
-        load_inference_artifacts(bad_rf_dir, track="fast")
+        load_inference_artifacts(bad_rf_dir)
 
     bad_t1_lgb_dir = tmp_path / "bad_t1_lgb_dim"
     shutil.copytree(trained_2tier_env["ckpt_dir"], bad_t1_lgb_dir)
@@ -841,7 +844,7 @@ def test_load_inference_artifacts_fast_track_and_contract_validation(
         str(get_checkpoint_paths(bad_t1_lgb_dir)["tier1b_lgbm"])
     )
     with pytest.raises(ValueError, match="tier1b.*LightGBM 피처 수"):
-        load_inference_artifacts(bad_t1_lgb_dir, track="fast")
+        load_inference_artifacts(bad_t1_lgb_dir)
 
 
 def test_build_future_features_values_errors_and_reference_integration(
@@ -991,25 +994,11 @@ def test_operational_e2e_without_weather_or_festival_dependency(
 
     monkeypatch.setattr(pipeline_mod, "run_feature_pipeline", _run_sample_fp)
 
-    fast_1ep = {
-        **FAST_TEST_CONFIG,
-        "model": {
-            **FAST_TEST_CONFIG["model"],
-            "tier0": {
-                **FAST_TEST_CONFIG["model"]["tier0"],
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
-                    "tune_epochs": 1,
-                    "final_epochs": 1,
-                },
-            },
-        },
-    }
     artifacts_dir = tmp_path / "artifacts"
     train_res = run_pipeline(
         mode="train",
         step="all",
-        config_dict=fast_1ep,
+        config_dict=FAST_TEST_CONFIG,
         output_dir=artifacts_dir,
         features_path=features_out,
     )
@@ -1019,7 +1008,6 @@ def test_operational_e2e_without_weather_or_festival_dependency(
     pred_res = run_batch_inference(
         start_date="2026-01-01",
         days=2,
-        track="accurate",
         tier="auto",
         checkpoint_dir=artifacts_dir / "checkpoints",
         output_path=pred_out,
