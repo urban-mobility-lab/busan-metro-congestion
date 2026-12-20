@@ -24,7 +24,6 @@ from busan_metro_congestion.api.aui import (
     DEFAULT_SKILL_PATH,
     AuiChatService,
     ChatCompletionClient,
-    query_station_predictions,
 )
 from busan_metro_congestion.api.baseline import BaselineProfileStore
 from busan_metro_congestion.api.calendar import (
@@ -57,6 +56,7 @@ from busan_metro_congestion.api.schemas import (
     Station,
 )
 from busan_metro_congestion.api.stations import STATION_MASTER_PATH, StationRepository
+from busan_metro_congestion.api.tools import query_station_predictions
 from busan_metro_congestion.config import PROJECT_ROOT
 from busan_metro_congestion.modeling.predict import DEFAULT_CHECKPOINT_DIR
 from busan_metro_congestion.ops.orchestrator import (
