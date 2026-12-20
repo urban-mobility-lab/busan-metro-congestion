@@ -14,13 +14,22 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from busan_metro_congestion.api.calendar import (
+    MAX_CALENDAR_SPAN_DAYS,
+    CalendarRepository,
+    validate_calendar_span,
+)
 from busan_metro_congestion.api.errors import ApiError
 from busan_metro_congestion.api.predictions import (
+    DEFAULT_FAR_DATE_NOTICE_DAYS,
+    KST,
     PredictionStore,
     PredictionStoreUnavailableError,
+    forecast_lead,
     kst_naive_to_aware,
     utc_naive_to_kst,
 )
+from busan_metro_congestion.api.prompting import WEEKDAYS_KO
 from busan_metro_congestion.api.schemas import (
     HourlyPrediction,
     ModelInfo,
@@ -171,6 +180,7 @@ def query_station_predictions(
     station_id: int,
     date: dt.date,
     hour: list[int] | None = None,
+    far_date_notice_days: int = DEFAULT_FAR_DATE_NOTICE_DAYS,
 ) -> PredictionResponse:
     """`/api/v1/predictions`와 `get_predictions` 도구가 공유하는 예측 조회·검증 핵심 로직."""
     hours = sorted(set(hour)) if hour else ALL_HOURS
@@ -210,11 +220,15 @@ def query_station_predictions(
 
     selected = [by_hour[h] for h in hours]
     latest = max(selected, key=lambda r: r["generated_at"])
+    generated_at = utc_naive_to_kst(latest["generated_at"])
+    lead_days, far_date_notice = forecast_lead(date, generated_at, far_date_notice_days)
     return PredictionResponse(
         **station.model_dump(),
         date=date,
         model_version=str(latest["model_version"]),
-        generated_at=utc_naive_to_kst(latest["generated_at"]),
+        generated_at=generated_at,
+        lead_days=lead_days,
+        far_date_notice=far_date_notice,
         predictions=[
             HourlyPrediction(
                 hour=int(r["target_hour"]),
@@ -461,8 +475,53 @@ def _to_json(model: Any) -> Any:
     return json.loads(model.model_dump_json())
 
 
+def calendar_days_with_context(
+    *,
+    calendar: CalendarRepository,
+    store: PredictionStore,
+    today: dt.date,
+    date_from: dt.date,
+    date_to: dt.date,
+) -> dict[str, Any]:
+    """날짜 범위의 요일·공휴일에 오늘 기준 일수와 예측 가능 기간 포함 여부를 붙인다.
+
+    달력 마스터 범위 밖 날짜도 요일만으로 채우고 `is_holiday`를 null로 둔다.
+    """
+    validate_calendar_span(date_from, date_to)
+    try:
+        info = store.info()
+        prediction_range: dict[str, str] | None = {
+            "available_from": info.available_from.isoformat(),
+            "available_to": info.available_to.isoformat(),
+        }
+    except PredictionStoreUnavailableError:
+        info = None
+        prediction_range = None
+
+    days: list[dict[str, Any]] = []
+    for offset in range((date_to - date_from).days + 1):
+        d = date_from + dt.timedelta(days=offset)
+        item = calendar.get(d).model_dump(mode="json")
+        item["weekday_ko"] = WEEKDAYS_KO[d.weekday()]
+        item["days_from_today"] = (d - today).days
+        item["in_prediction_range"] = (
+            None if info is None else info.available_from <= d <= info.available_to
+        )
+        days.append(item)
+    return {
+        "today": today.isoformat(),
+        "prediction_range": prediction_range,
+        "days": days,
+    }
+
+
 def build_prediction_tools(
-    *, stations: StationRepository, store: PredictionStore
+    *,
+    stations: StationRepository,
+    store: PredictionStore,
+    calendar: CalendarRepository,
+    now_provider: Callable[[], dt.datetime],
+    far_date_notice_days: int = DEFAULT_FAR_DATE_NOTICE_DAYS,
 ) -> list[ToolSpec]:
     """사전 예측 결과 조회용 읽기 전용 도구 명세와 실행 함수를 만든다."""
 
@@ -490,10 +549,23 @@ def build_prediction_tools(
             station_id=parse_int_arg(raw_sid, "station_id"),
             date=parse_date_arg(raw_date, "date"),
             hour=_parse_hours_arg(arguments.get("hour")),
+            far_date_notice_days=far_date_notice_days,
         )
         body = _to_json(response)
         body["summary"] = summarize_predictions(response)
         return body
+
+    def get_calendar(arguments: Mapping[str, Any]) -> Any:
+        date_from = parse_date_arg(require_arg(arguments, "date_from"), "date_from")
+        raw_to = arguments.get("date_to")
+        date_to = date_from if raw_to is None else parse_date_arg(raw_to, "date_to")
+        return calendar_days_with_context(
+            calendar=calendar,
+            store=store,
+            today=now_provider().astimezone(KST).date(),
+            date_from=date_from,
+            date_to=date_to,
+        )
 
     return [
         ToolSpec(
@@ -582,5 +654,34 @@ def build_prediction_tools(
                 },
             ),
             get_predictions,
+        ),
+        ToolSpec(
+            ToolDefinition(
+                name="get_calendar",
+                description=(
+                    "날짜 범위의 요일·주말·공휴일(day_type)과 오늘부터의 일수(days_from_today), "
+                    "예측 가능 기간 포함 여부(in_prediction_range)를 조회한다. "
+                    "프롬프트 달력 표에 없는 날짜나 '3월 둘째 주 토요일'처럼 먼 날짜를 "
+                    "해석할 때 사용한다."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "date_from": {
+                            "type": "string",
+                            "description": "시작일 YYYY-MM-DD (필수)",
+                        },
+                        "date_to": {
+                            "type": "string",
+                            "description": (
+                                "종료일 YYYY-MM-DD (포함). 생략 시 date_from 하루. "
+                                f"최대 {MAX_CALENDAR_SPAN_DAYS}일"
+                            ),
+                        },
+                    },
+                    "required": ["date_from"],
+                },
+            ),
+            get_calendar,
         ),
     ]

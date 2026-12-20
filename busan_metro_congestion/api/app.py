@@ -28,15 +28,17 @@ from busan_metro_congestion.api.aui import (
 from busan_metro_congestion.api.baseline import BaselineProfileStore
 from busan_metro_congestion.api.calendar import (
     CALENDAR_MASTER_PATH,
-    MAX_CALENDAR_SPAN_DAYS,
     CalendarRepository,
+    validate_calendar_span,
 )
 from busan_metro_congestion.api.errors import ApiError, register_error_handlers
 from busan_metro_congestion.api.network import query_network_predictions
 from busan_metro_congestion.api.ops_status import read_ops_status
 from busan_metro_congestion.api.predictions import (
     DEFAULT_PREDICTIONS_PATH,
+    KST,
     PredictionStore,
+    far_date_notice_days_from_env,
 )
 from busan_metro_congestion.api.rate_limit import (
     SlidingWindowRateLimiter,
@@ -56,7 +58,11 @@ from busan_metro_congestion.api.schemas import (
     Station,
 )
 from busan_metro_congestion.api.stations import STATION_MASTER_PATH, StationRepository
-from busan_metro_congestion.api.tools import query_station_predictions
+from busan_metro_congestion.api.tools import (
+    ToolRegistry,
+    build_prediction_tools,
+    query_station_predictions,
+)
 from busan_metro_congestion.config import PROJECT_ROOT
 from busan_metro_congestion.modeling.predict import DEFAULT_CHECKPOINT_DIR
 from busan_metro_congestion.ops.orchestrator import (
@@ -114,11 +120,27 @@ def create_app(
     cors_origins: Sequence[str] | None = None,
     chat_rate_limit_per_minute: int | None = None,
     chat_rate_limit_exempt: Sequence[str] | None = None,
+    far_date_notice_days: int | None = None,
 ) -> FastAPI:
     stations = StationRepository(station_master_path)
     store = PredictionStore(predictions_path)
     calendar = CalendarRepository(calendar_path)
     baselines = BaselineProfileStore(checkpoint_dir)
+    resolved_now = now_provider or (lambda: dt.datetime.now(KST))
+    notice_days = (
+        far_date_notice_days
+        if far_date_notice_days is not None
+        else far_date_notice_days_from_env()
+    )
+    tool_registry = ToolRegistry(
+        build_prediction_tools(
+            stations=stations,
+            store=store,
+            calendar=calendar,
+            now_provider=resolved_now,
+            far_date_notice_days=notice_days,
+        )
+    )
     chat_limiter = SlidingWindowRateLimiter(
         limit=chat_rate_limit_per_minute
         if chat_rate_limit_per_minute is not None
@@ -137,9 +159,10 @@ def create_app(
         stations=stations,
         store=store,
         llm_client=chat_backend,
+        tool_executor=tool_registry,
         skill_path=skill_path,
         gpu_lock_path=gpu_lock_path,
-        now_provider=now_provider,
+        now_provider=resolved_now,
     )
 
     app = FastAPI(
@@ -202,6 +225,7 @@ def create_app(
             station_id=station_id,
             date=date,
             hour=hour,
+            far_date_notice_days=notice_days,
         )
 
     @router.get(
@@ -213,7 +237,11 @@ def create_app(
         date: Annotated[dt.date, Query(description="조회 운행일 (YYYY-MM-DD, KST)")],
     ) -> NetworkPredictionResponse:
         return query_network_predictions(
-            store=store, calendar=calendar, baselines=baselines, date=date
+            store=store,
+            calendar=calendar,
+            baselines=baselines,
+            date=date,
+            far_date_notice_days=notice_days,
         )
 
     @router.get(
@@ -223,14 +251,7 @@ def create_app(
         date_from: Annotated[dt.date, Query(description="시작일 (YYYY-MM-DD)")],
         date_to: Annotated[dt.date, Query(description="종료일 (YYYY-MM-DD, 포함)")],
     ) -> list[CalendarDay]:
-        span = (date_to - date_from).days
-        if span < 0 or span >= MAX_CALENDAR_SPAN_DAYS:
-            raise ApiError(
-                422,
-                "INVALID_DATE_RANGE",
-                "date_to는 date_from 이후여야 하며 조회 기간은 "
-                f"최대 {MAX_CALENDAR_SPAN_DAYS}일입니다.",
-            )
+        validate_calendar_span(date_from, date_to)
         return calendar.between(date_from, date_to)
 
     @router.get("/ops/status", response_model=OpsStatusResponse)

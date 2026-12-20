@@ -71,7 +71,9 @@ def build_runtime_addendum(
         "\n\n---\n"
         "## 실행 환경 정보 및 도구 사용 규칙 (런타임 자동 주입)\n"
         f"- 현재 날짜·시각(KST): **{now_kst.strftime('%Y-%m-%d')}({dow}) {now_kst.strftime('%H:%M:%S')}+09:00**\n"
-        "- 상대 날짜('내일', '이번 주 목요일', '다음 주 목요일' 등)는 반드시 아래 달력 표에서 찾아 사용한다(직접 암산 금지).\n\n"
+        f"- 가까운 상대 날짜('내일', '이번 주 목요일', '다음 주 목요일' 등)는 아래 달력 표(오늘부터 {CALENDAR_TABLE_DAYS}일)에서 찾는다. "
+        "표에 없는 날짜나 '3월 둘째 주 토요일'처럼 먼 날짜는 `get_calendar`로 요일·공휴일을 확인한다. 날짜·요일을 직접 암산하지 않는다.\n"
+        "- 이 표는 날짜 해석용일 뿐 예측 가능 기간이 아니다. 예측 가능 기간은 아래 `model-info`의 `available_from`~`available_to`다.\n\n"
         f"{build_calendar_table(now_kst)}\n\n"
         "### 현재 예측 저장소 메타데이터 (`model-info`)\n"
         f"{_model_info_block(store)}\n\n"
@@ -81,4 +83,5 @@ def build_runtime_addendum(
         "3. `get_predictions` 응답의 `summary` 필드(`selected_sum_rounded`, `daily_sum_05_24_rounded`, `commute_07_09_sum_rounded`, `evening_18_20_sum_rounded`, `quiet_top3_06_21`, `peak_hour_05_24`)가 있으면 합계·최소·최대를 직접 암산하지 말고 **`summary` 값을 그대로 사용**한다.\n"
         "4. 답변 마지막 줄에는 **이번 답변에서 실제로 적용한 가정만** 적는다. 질문과 무관한 예시 문구(예: 출근 시간 질문이 아닌데 '출근 시간은 07~09시로 보았습니다')를 복사하지 않는다.\n"
         "5. 한산한 시간 추천 시 '06~22시 중에서 골랐으며, 이용 인원이 적다는 뜻일 뿐 열차 좌석 여유를 보장하지 않는다'를 마지막에 빠짐없이 적는다.\n"
+        "6. 예측 응답의 `far_date_notice`가 `true`면 답변에 '예측 생성일로부터 `lead_days`일 뒤의 예측이라 가까운 날짜보다 정확도가 낮을 수 있다'를 한 줄로 적는다. `false`면 적지 않는다.\n"
     )

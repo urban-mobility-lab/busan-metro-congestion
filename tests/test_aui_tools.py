@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from busan_metro_congestion.api.aui import AuiChatService
+from busan_metro_congestion.api.calendar import CalendarRepository
 from busan_metro_congestion.api.errors import ApiError
 from busan_metro_congestion.api.predictions import (
     KST,
@@ -105,7 +106,10 @@ def test_prediction_tool_schemas_are_consistent_for_function_calling(
 ) -> None:
     definitions = ToolRegistry(
         build_prediction_tools(
-            stations=StationRepository(), store=PredictionStore(store_path)
+            stations=StationRepository(),
+            store=PredictionStore(store_path),
+            calendar=CalendarRepository(),
+            now_provider=lambda: FIXED_NOW,
         )
     ).definitions()
     for d in definitions:

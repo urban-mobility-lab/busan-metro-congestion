@@ -24,7 +24,8 @@ description: 부산 도시철도 1~4호선 역의 시간대별 예측 승객 수
 | `GET /api/v1/health` | 없음 | `{"status": "ok"}`. 서버 생존만 확인한다 |
 | `GET /api/v1/model-info` | 없음 | `model_version`, `generated_at`, 예측 가능 기간 `available_from`~`available_to`, `station_count`, `row_count` |
 | `GET /api/v1/stations` | `line_num`(1~4) 선택 | 역 목록. 역마다 `station_id`, `station_name`, `line_num`, `lat`, `lng` |
-| `GET /api/v1/predictions` | `station_id`, `date`(YYYY-MM-DD) 필수, `hour`(1~24) 선택·반복 가능 | 역 정보(`station_id`, `station_name`, `line_num`, `lat`, `lng`), `date`, `model_version`, `generated_at`, `predictions[]` |
+| `GET /api/v1/predictions` | `station_id`, `date`(YYYY-MM-DD) 필수, `hour`(1~24) 선택·반복 가능 | 역 정보(`station_id`, `station_name`, `line_num`, `lat`, `lng`), `date`, `model_version`, `generated_at`, `lead_days`, `far_date_notice`, `predictions[]` |
+| `GET /api/v1/calendar` | `date_from`, `date_to`(YYYY-MM-DD, 포함) 필수, 최대 92일 | 날짜마다 `date`, `weekday`(월=1…일=7), `is_weekend`, `is_holiday`, `day_type` |
 
 `predictions[]`의 항목은 `hour`, `target_datetime`, `predicted_passengers`(소수 첫째 자리 실수)다. `hour`를 생략하면 1~24 전체를 받는다. 중복 `hour`는 서버가 제거하고 오름차순으로 돌려준다.
 
@@ -50,6 +51,8 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
   "date": "2026-12-01",
   "model_version": "0.1.0-set1-sample",
   "generated_at": "2026-11-25T19:00:00+09:00",
+  "lead_days": 6,
+  "far_date_notice": false,
   "predictions": [
     {"hour": 8, "target_datetime": "2026-12-01T08:00:00+09:00", "predicted_passengers": 4195.6},
     {"hour": 24, "target_datetime": "2026-12-02T00:00:00+09:00", "predicted_passengers": 168.0}
@@ -78,6 +81,8 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 - `hour=h`는 `date`의 h시~h+1시다. `hour=8`은 08~09시다. **`hour=24`는 `date` 다음 날 00~01시**이며 `target_datetime`도 다음 날 00:00이다. `date`의 00~01시는 전날 `date`의 `hour=24`다.
 - `hour` 1~4(01~05시)는 열차 운행이 없는 시간이라 값이 아주 작다. 이 시간은 비교·추천 대상에서 뺀다.
 - 예측은 배치 추론이 미리 만들어 둔 값이다. 생성 시각은 `generated_at`이다.
+- `lead_days`는 예측 거리(운행일 - 생성일, 일)다. `far_date_notice`가 `true`면 먼 날짜 예측이라 가까운 날짜보다 정확도가 낮을 수 있다(7장 안내 문구). 기준 일수는 서버 설정이므로 직접 비교하지 않고 이 값을 따른다.
+- 예측 가능 기간의 길이는 고정되어 있지 않다. 항상 `model-info`의 `available_from`~`available_to`로 판단한다.
 - 제공하지 않는 정보: 과거 평소 값, 방향(상행/하행)별 수치, 승차·하차 분리, 혼잡률(%), 열차·칸·승강장 단위 값, 실시간 값, 1~4호선 밖 노선(동해선, 부산김해경전철 등).
 
 ## 2. 처리 순서
@@ -85,7 +90,7 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 1. **기준 시각 확인.** 현재 날짜·시각(KST)을 시스템 정보에서 얻는다. 알 수 없으면 사용자에게 날짜를 묻는다.
 2. **`GET /api/v1/model-info`** 로 `available_from`, `available_to`를 얻는다. 연결에 실패하면 `GET /api/v1/health`로 서버가 켜져 있는지 확인하고, 꺼져 있으면 6장의 연결 실패로 처리한다. `PREDICTION_NOT_READY`면 예측이 준비되지 않았다고 알리고 멈춘다.
 3. **`GET /api/v1/stations`** 로 역 목록을 얻는다. 같은 대화에서 이미 받았으면 재사용한다. 특정 호선 역만 필요하면 `line_num`을 넘긴다.
-4. 질문에서 **역 → station_id**(3장), **시간 표현 → date·hour**(4장)를 해석한다. 후보가 여러 개라 정할 수 없으면 호출 전에 되묻는다.
+4. 질문에서 **역 → station_id**(3장), **시간 표현 → date·hour**(4장)를 해석한다. 후보가 여러 개라 정할 수 없으면 호출 전에 되묻는다. 요일·공휴일 확인이 필요한 날짜는 **`GET /api/v1/calendar`** 로 확인한다(직접 계산하지 않는다).
 5. 날짜가 `available_from`~`available_to` 밖이면 `predictions`를 호출하지 않고 기간을 안내한다.
 6. **`GET /api/v1/predictions`** 를 역마다 호출한다. 시간대가 정해져 있으면 `hour`를 넘기고, 비교·추천이면 생략해 24시간 전체를 받는다.
 7. 질문 유형(5장)에 맞게 응답 수치만으로 답한다(7장 형식).
@@ -160,6 +165,7 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 | --- | --- | --- |
 | 오늘 / 내일 / 모레 | 오늘 / +1일 / +2일 | 질문에 따라 |
 | 이번 주 금요일, 12월 5일 | 해당 날짜 | 질문에 따라 |
+| 3월 둘째 주 토요일, 다음 달 첫 공휴일 등 먼 날짜 | `calendar`로 해당 기간을 조회해 고른 날짜 | 질문에 따라 |
 | 출근 시간, 아침 러시아워 | 해당 날짜 | 7, 8 (07~09시) |
 | 퇴근 시간, 저녁 러시아워 | 해당 날짜 | 18, 19 (18~20시) |
 | 점심 | 해당 날짜 | 12 (12~13시) |
@@ -212,6 +218,7 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 | 상황 | 처리 |
 | --- | --- |
 | 날짜가 `available_from`~`available_to` 밖 | 호출하지 않고 "조회 가능한 기간은 ○~○"을 알린다. 수치 없음 |
+| 기간 안의 먼 날짜(`far_date_notice: true`) | 정상으로 답하고, 정확도가 낮을 수 있다는 안내를 한 줄 덧붙인다(7장) |
 | 기간 안인데 `DATE_OUT_OF_RANGE` | "○○역 ○월 ○일 예측은 아직 없다"고 알리고 기간 안의 다른 날짜를 물어볼 수 있다고 안내 |
 | `PREDICTION_NOT_READY` | 예측이 아직 준비되지 않았다고 알리고 나중에 다시 물어보라고 안내. 재시도하지 않음 |
 | 없는 역(3장 5단계 또는 `STATION_NOT_FOUND`) | 1~4호선 역이 아니거나 이름을 찾지 못했다고 알리고 비슷한 이름 후보가 있으면 제시 |
@@ -224,5 +231,6 @@ curl -s -G "$BUSAN_METRO_API_BASE/api/v1/predictions" \
 
 - 첫 줄에 결론("내일(12/1 화) 서면역 1호선 08~09시 예측은 약 4,196명입니다").
 - 이어서 근거 수치. 여러 값은 표로.
+- `far_date_notice`가 `true`인 값을 썼으면: "예측 생성일로부터 ○일 뒤의 예측이라 가까운 날짜보다 정확도가 낮을 수 있습니다." `false`면 적지 않는다.
 - 마지막에 가정과 출처 한 줄: "출근 시간은 07~09시로 보았습니다 · 모델 ○○, 생성 ○○".
 - 숫자는 천 단위 쉼표, 단위 "명". 응답 값을 반올림해 "약"을 붙일 수는 있지만 새 값을 만들지 않는다. 합계·차이는 응답 값으로 계산한 뒤 반올림한다.

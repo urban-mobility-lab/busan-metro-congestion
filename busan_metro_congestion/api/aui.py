@@ -19,8 +19,13 @@ from typing import Any, Protocol
 
 import requests
 
+from busan_metro_congestion.api.calendar import CalendarRepository
 from busan_metro_congestion.api.errors import ApiError
-from busan_metro_congestion.api.predictions import KST, PredictionStore
+from busan_metro_congestion.api.predictions import (
+    KST,
+    PredictionStore,
+    far_date_notice_days_from_env,
+)
 from busan_metro_congestion.api.prompting import build_runtime_addendum
 from busan_metro_congestion.api.schemas import ChatResponse, ChatToolTrace
 from busan_metro_congestion.api.stations import StationRepository
@@ -231,6 +236,7 @@ class AuiChatService:
         store: PredictionStore,
         llm_client: ChatCompletionClient | None = None,
         tool_executor: ToolExecutor | None = None,
+        calendar: CalendarRepository | None = None,
         skill_path: Path = DEFAULT_SKILL_PATH,
         session_store: SessionStore | None = None,
         gpu_lock_path: Path | None = None,
@@ -239,8 +245,15 @@ class AuiChatService:
     ) -> None:
         self._store = store
         self._llm = llm_client or OllamaChatClient()
+        self._now_provider = now_provider or (lambda: dt.datetime.now(KST))
         self._tools: ToolExecutor = tool_executor or ToolRegistry(
-            build_prediction_tools(stations=stations, store=store)
+            build_prediction_tools(
+                stations=stations,
+                store=store,
+                calendar=calendar or CalendarRepository(),
+                now_provider=self._now_provider,
+                far_date_notice_days=far_date_notice_days_from_env(),
+            )
         )
         self._skill_path = Path(skill_path)
         self._skill_text = self._skill_path.read_text(encoding="utf-8")
@@ -251,7 +264,6 @@ class AuiChatService:
             if gpu_lock_path is not None
             else (Path(env_lock) if env_lock else DEFAULT_GPU_LOCK_PATH)
         )
-        self._now_provider = now_provider or (lambda: dt.datetime.now(KST))
         self._max_tool_rounds = max_tool_rounds
 
     @property

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,8 @@ KST = dt.timezone(dt.timedelta(hours=9), "KST")
 
 SERVICE_HOURS = (5, 24)
 CONGESTION_QUANTILES = {"moderate": 0.50, "caution": 0.78, "crowded": 0.92}
+DEFAULT_FAR_DATE_NOTICE_DAYS = 14
+FAR_DATE_NOTICE_DAYS_ENV = "BUSAN_METRO_FAR_DATE_NOTICE_DAYS"
 
 
 class PredictionStoreUnavailableError(RuntimeError):
@@ -55,6 +58,32 @@ def utc_naive_to_kst(value: dt.datetime) -> dt.datetime:
 def kst_naive_to_aware(value: dt.datetime) -> dt.datetime:
     """저장소의 naive KST 시각(`target_datetime`)에 KST 오프셋을 붙인다."""
     return value.replace(tzinfo=KST)
+
+
+def far_date_notice_days_from_env() -> int:
+    """먼 날짜 안내 기준 일수. 환경 변수가 없으면 기본값, 정수가 아니거나 음수면 명시 실패."""
+    raw = os.getenv(FAR_DATE_NOTICE_DAYS_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_FAR_DATE_NOTICE_DAYS
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{FAR_DATE_NOTICE_DAYS_ENV}는 0 이상의 정수여야 합니다. 받은 값: {raw!r}"
+        ) from exc
+    if value < 0:
+        raise ValueError(
+            f"{FAR_DATE_NOTICE_DAYS_ENV}는 0 이상의 정수여야 합니다. 받은 값: {raw!r}"
+        )
+    return value
+
+
+def forecast_lead(
+    date: dt.date, generated_at_kst: dt.datetime, notice_days: int
+) -> tuple[int, bool]:
+    """예측 거리(운행일 - 배치 생성일, KST 날짜 기준 일수)와 먼 날짜 안내 여부."""
+    lead_days = (date - generated_at_kst.astimezone(KST).date()).days
+    return lead_days, lead_days >= notice_days
 
 
 class PredictionStore:

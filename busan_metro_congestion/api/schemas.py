@@ -32,6 +32,15 @@ class PredictionResponse(Station):
     date: dt.date = Field(description="조회 운행일 (KST)")
     model_version: str = Field(description="모델 버전")
     generated_at: dt.datetime = Field(description="배치 생성 시각 (KST)")
+    lead_days: int = Field(
+        description="예측 거리: 운행일 - 배치 생성일 (KST 날짜 기준 일수)"
+    )
+    far_date_notice: bool = Field(
+        description=(
+            "예측 거리가 안내 기준 일수 이상이면 true. "
+            "먼 날짜 예측은 가까운 날짜보다 정확도가 낮을 수 있음을 안내한다"
+        )
+    )
     predictions: list[HourlyPrediction]
 
 
@@ -138,6 +147,15 @@ class StationDayPrediction(BaseModel):
 class NetworkPredictionResponse(CalendarDay):
     model_version: str = Field(description="모델 버전")
     generated_at: dt.datetime = Field(description="배치 생성 시각 (KST)")
+    lead_days: int = Field(
+        description="예측 거리: 운행일 - 배치 생성일 (KST 날짜 기준 일수)"
+    )
+    far_date_notice: bool = Field(
+        description=(
+            "예측 거리가 안내 기준 일수 이상이면 true. "
+            "먼 날짜 예측은 가까운 날짜보다 정확도가 낮을 수 있음을 안내한다"
+        )
+    )
     congestion_thresholds: CongestionThresholds = Field(
         description="저장소 전체 운행 시간대(05~24시) 예측값 분위수 기반 상대 등급 경계"
     )
