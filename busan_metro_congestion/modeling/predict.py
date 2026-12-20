@@ -1,13 +1,14 @@
 """
-공백기 내성 2-Tier 운영 배치 추론 및 산출물 스키마 모듈 (Tier 1b Gap-Safe 77d+YoY / Tier 0 Zero-Lag)
+2-Tier 운영 배치 추론 및 산출물 스키마 모듈 (Tier 1b 같은 요일 1·2년 전 실적 / Tier 0 달력+프로파일)
 
 주요 책임:
 1. 예측 산출물 스키마 계약(PREDICTION_SCHEMA, 9컬럼) 정의 및 무결성 검증(validate_predictions_df)
 2. 동일 디렉터리 임시 파일 + os.replace() 기반 원자적 Parquet/JSON 교체
 3. data/reference/{station_master,calendar_master}.parquet + StationTargetEncoder + StationProfileEncoder 기반
    미래 피처 생성 (target_hour 1~24, 심야 24시 -> 익일 00:00:00 경계 보존)
-4. 2-Tier 체크포인트 엄격 로드 (부재 시 FileNotFoundError)
-5. 행별 자동 라우팅(Tier 1b 우선 -> 공백 > 77일/결측/신규역 행만 Tier 0 폴백) 및 추론 매니페스트 기록
+4. 2-Tier 체크포인트(Random Forest + LightGBM) 엄격 로드 (부재 시 FileNotFoundError)
+5. 행별 자동 라우팅(실적 공백 728일 이하이고 같은 요일 실적이 있는 행 -> Tier 1b, 결측·신규역 행 -> Tier 0)
+   및 기본 예측 기간(오늘 ~ 마지막 실적일 + 728일, 달력 마스터 말일 이내) 결정, 추론 매니페스트 기록
 """
 
 from __future__ import annotations
@@ -29,23 +30,20 @@ import polars as pl
 
 from busan_metro_congestion.config import (
     ARTIFACTS_DIR,
-    DEVICE,
     FEATURES_DATA_DIR,
     REFERENCE_DATA_DIR,
     set_seed,
 )
-from busan_metro_congestion.modeling.day_ahead_net import (
-    DayAheadBundle,
-    predict_day_ahead_bundle,
-)
 from busan_metro_congestion.modeling.ensemble import blend_fast_track
 from busan_metro_congestion.preprocess.gap_safe import (
-    GAP_DAYS,
     TIER0_FEATURES,
-    TIER1B_FEATURES,
     StationProfileEncoder,
     add_day_type,
-    attach_inference_gap_safe_features,
+)
+from busan_metro_congestion.preprocess.same_week import (
+    MAIN_TIER_FEATURES,
+    MAX_HISTORY_GAP_DAYS,
+    attach_inference_same_week_features,
 )
 from busan_metro_congestion.preprocess.subway import (
     StationTargetEncoder,
@@ -56,8 +54,7 @@ logger = logging.getLogger("modeling_predict")
 
 KST = timezone(timedelta(hours=9))
 
-OPERATIONAL_FEATURE_SET = "operational_gap_safe_2tier"
-SUPPORTED_TRACKS = ("accurate", "fast")
+OPERATIONAL_FEATURE_SET = "operational_same_week_2tier"
 SUPPORTED_TIERS = ("auto", "tier1b", "tier0")
 VALID_LINE_NUMS = frozenset({1, 2, 3, 4})
 
@@ -193,10 +190,8 @@ def get_checkpoint_paths(
         "profile_encoder": ckpt_dir / "station_profiles.parquet",
         "tier0_lgbm": ckpt_dir / "tier0_lgbm.txt",
         "tier0_rf": ckpt_dir / "tier0_rf.joblib",
-        "tier0_day_ahead": ckpt_dir / "tier0_day_ahead.pt",
         "tier1b_lgbm": ckpt_dir / "tier1b_lgbm.txt",
         "tier1b_rf": ckpt_dir / "tier1b_rf.joblib",
-        "tier1b_day_ahead": ckpt_dir / "tier1b_day_ahead.pt",
         "manifest": ckpt_dir / "model_manifest.json",
     }
 
@@ -580,15 +575,13 @@ def build_future_features(
 
 @dataclass(frozen=True)
 class LoadedTierModels:
-    """단일 티어(tier0 또는 tier1b)의 로드된 모델·가중치 번들."""
+    """단일 티어(tier0 또는 tier1b)의 로드된 Random Forest·LightGBM 모델과 결합 가중치."""
 
     tier_name: str
     selected_features: list[str]
     lgbm_booster: lgb.Booster
     rf_model: Any
-    fast_weights: dict[str, float]
-    accurate_weights: dict[str, float]
-    day_ahead_bundle: DayAheadBundle | None = None
+    weights: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -596,9 +589,8 @@ class LoadedInferenceArtifacts:
     """2-Tier 운영 배치 추론에 필요한 체크포인트·인코더·매니페스트 번들."""
 
     feature_set: str
-    track: str
     model_version: str
-    gap_days: int
+    max_gap_days: int
     manifest: dict[str, Any]
     target_encoder: StationTargetEncoder
     profile_encoder: StationProfileEncoder
@@ -632,7 +624,6 @@ def _load_tier_models(
     tier_meta: dict[str, Any],
     expected_features: list[str],
     paths: dict[str, Path],
-    track: str,
 ) -> LoadedTierModels:
     selected_features = tier_meta.get("selected_features")
     if selected_features != expected_features:
@@ -641,24 +632,13 @@ def _load_tier_models(
             f"기대={expected_features}, 실제={selected_features}"
         )
 
-    weights_root = tier_meta.get("weights", {})
-    fast_w = _validate_two_weights(
-        weights_root.get("fast_track", {}), ("w_rf", "w_lgb"), f"{tier_name}.fast_track"
-    )
-    acc_w = _validate_two_weights(
-        weights_root.get("accurate_track", {}),
-        ("w_fast", "w_nn"),
-        f"{tier_name}.accurate_track",
+    weights = _validate_two_weights(
+        tier_meta.get("weights") or {}, ("w_rf", "w_lgb"), f"{tier_name}.weights"
     )
 
     lgbm_path = paths[f"{tier_name}_lgbm"]
     rf_path = paths[f"{tier_name}_rf"]
-    da_path = paths[f"{tier_name}_day_ahead"]
-
-    req_files = [lgbm_path, rf_path]
-    if track == "accurate":
-        req_files.append(da_path)
-    missing = [str(p) for p in req_files if not p.exists()]
+    missing = [str(p) for p in (lgbm_path, rf_path) if not p.exists()]
     if missing:
         raise FileNotFoundError(
             f"'{tier_name}' 추론에 필요한 체크포인트 파일이 없습니다: {', '.join(missing)}"
@@ -679,31 +659,19 @@ def _load_tier_models(
             f"기대({len(expected_features)})와 일치하지 않습니다."
         )
 
-    da_bundle: DayAheadBundle | None = None
-    if track == "accurate":
-        da_bundle = DayAheadBundle.load(da_path, device=DEVICE)
-
     return LoadedTierModels(
         tier_name=tier_name,
         selected_features=list(expected_features),
         lgbm_booster=lgbm_booster,
         rf_model=rf_model,
-        fast_weights=fast_w,
-        accurate_weights=acc_w,
-        day_ahead_bundle=da_bundle,
+        weights=weights,
     )
 
 
 def load_inference_artifacts(
     checkpoint_dir: Path | str = DEFAULT_CHECKPOINT_DIR,
-    track: str = "accurate",
 ) -> LoadedInferenceArtifacts:
     """2-Tier 배치 추론 체크포인트·인코더·매니페스트를 엄격 검증 후 로드합니다."""
-    if track not in SUPPORTED_TRACKS:
-        raise ValueError(
-            f"지원하지 않는 추론 트랙입니다: '{track}'. ({', '.join(SUPPORTED_TRACKS)} 중 선택)"
-        )
-
     resolved_dir = resolve_checkpoint_dir(checkpoint_dir)
     paths = get_checkpoint_paths(resolved_dir, resolve_active=False)
     base_required = ["manifest", "target_encoder", "profile_encoder"]
@@ -726,7 +694,15 @@ def load_inference_artifacts(
     if not model_version:
         raise ValueError("매니페스트에 유효한 'model_version'이 없습니다.")
 
-    gap_days = int(manifest.get("gap_days", GAP_DAYS))
+    max_gap_raw = manifest.get("max_gap_days")
+    if not isinstance(max_gap_raw, int) or not (
+        1 <= max_gap_raw <= MAX_HISTORY_GAP_DAYS
+    ):
+        raise ValueError(
+            f"매니페스트 'max_gap_days'는 1 이상 {MAX_HISTORY_GAP_DAYS} 이하 정수여야 합니다: "
+            f"{max_gap_raw!r}"
+        )
+
     tiers_meta = manifest.get("tiers", {})
     if "tier0" not in tiers_meta or not tiers_meta["tier0"].get("available", False):
         raise ValueError("매니페스트에 필수 폴백 모델 'tier0' 정보가 없습니다.")
@@ -734,20 +710,17 @@ def load_inference_artifacts(
     target_encoder = StationTargetEncoder.load_mapping(paths["target_encoder"])
     profile_encoder = StationProfileEncoder.load_mapping(paths["profile_encoder"])
 
-    tier0 = _load_tier_models(
-        "tier0", tiers_meta["tier0"], TIER0_FEATURES, paths, track
-    )
+    tier0 = _load_tier_models("tier0", tiers_meta["tier0"], TIER0_FEATURES, paths)
     tier1b: LoadedTierModels | None = None
     if tiers_meta.get("tier1b", {}).get("available", False):
         tier1b = _load_tier_models(
-            "tier1b", tiers_meta["tier1b"], TIER1B_FEATURES, paths, track
+            "tier1b", tiers_meta["tier1b"], MAIN_TIER_FEATURES, paths
         )
 
     return LoadedInferenceArtifacts(
         feature_set=OPERATIONAL_FEATURE_SET,
-        track=track,
         model_version=model_version,
-        gap_days=gap_days,
+        max_gap_days=max_gap_raw,
         manifest=manifest,
         target_encoder=target_encoder,
         profile_encoder=profile_encoder,
@@ -756,15 +729,8 @@ def load_inference_artifacts(
     )
 
 
-def _predict_with_tier(
-    tier_models: LoadedTierModels,
-    df: pl.DataFrame,
-    track: str,
-    history_df: pl.DataFrame | None = None,
-    date_col: str = "target_date",
-    hour_col: str = "target_hour",
-) -> np.ndarray:
-    """단일 티어 모델(Fast-Track 또는 Accurate-Track)로 비음수 예측 배열을 산출합니다."""
+def _predict_with_tier(tier_models: LoadedTierModels, df: pl.DataFrame) -> np.ndarray:
+    """단일 티어의 Random Forest·LightGBM 가중 결합으로 비음수 예측 배열을 산출합니다."""
     if len(df) == 0:
         return np.array([], dtype=np.float32)
 
@@ -777,40 +743,25 @@ def _predict_with_tier(
     pred_rf = np.clip(
         np.asarray(tier_models.rf_model.predict(X), dtype=np.float64), 0.0, None
     )
-    pred_fast = np.clip(
-        blend_fast_track(
-            pred_rf,
-            pred_lgb,
-            w_rf=tier_models.fast_weights["w_rf"],
-            w_lgb=tier_models.fast_weights["w_lgb"],
-        ),
-        0.0,
-        None,
+    pred = blend_fast_track(
+        pred_rf,
+        pred_lgb,
+        w_rf=tier_models.weights["w_rf"],
+        w_lgb=tier_models.weights["w_lgb"],
     )
-    if track == "fast":
-        return pred_fast.astype(np.float32)
+    return np.clip(pred, 0.0, None).astype(np.float32)
 
-    assert tier_models.day_ahead_bundle is not None
-    pred_nn = predict_day_ahead_bundle(
-        tier_models.day_ahead_bundle,
-        df,
-        history_df=history_df,
-        date_col=date_col,
-        hour_col=hour_col,
-        device=DEVICE,
-    )
-    pred_acc = (
-        tier_models.accurate_weights["w_fast"] * pred_fast
-        + tier_models.accurate_weights["w_nn"] * pred_nn
-    )
-    return np.clip(pred_acc, 0.0, None).astype(np.float32)
+
+def _trained_station_ids(profile_encoder: StationProfileEncoder) -> set[int] | None:
+    if profile_encoder.station_means is None:
+        return None
+    return {int(s) for s in profile_encoder.station_means["station_id"].to_list()}
 
 
 def run_batch_inference(
     start_date: date | str | None = None,
     end_date: date | str | None = None,
     days: int | None = None,
-    track: str = "accurate",
     tier: str = "auto",
     checkpoint_dir: Path | str | None = None,
     output_path: Path | str | None = None,
@@ -823,13 +774,15 @@ def run_batch_inference(
     seed: int = 42,
 ) -> dict[str, Any]:
     """
-    2-Tier Gap-Safe 운영 배치 추론 파이프라인을 단독·멱등 실행합니다.
+    2-Tier 운영 배치 추론 파이프라인을 단독·멱등 실행합니다.
 
-    - tier='auto' (기본): 기본 경로에 실적 파일이 있고 Tier 1b가 가용하면
-      행별 자동 라우팅(gap <= 77일 & 실적 완전 행 -> Tier 1b, 공백/결측/신규역 행 -> Tier 0 폴백).
+    - tier='auto' (기본): 실적 파일이 있고 Tier 1b가 가용하면 행별 자동 라우팅
+      (실적 공백 728일 이하이고 같은 요일 1·2년 전 실적이 있는 행 -> Tier 1b, 결측·신규역 행 -> Tier 0).
+      종료일을 지정하지 않으면 '마지막 실적일 + 공백 한도'와 달력 마스터 말일 중 이른 날까지 예측하며,
+      그보다 먼 종료일을 지정하면 ValueError로 거부합니다.
     - tier='tier1b': Tier 1b 강제 (실적 파일·체크포인트 부재 시 FileNotFoundError,
       비적격 행 존재 시 ValueError).
-    - tier='tier0': 과거 실적 파일 없이 Zero-Lag Tier 0 단독 추론.
+    - tier='tier0': 과거 실적 파일 없이 달력+평균 프로파일 Tier 0 단독 추론.
     - history_path를 명시 지정했는데 파일이 없으면 모드와 무관하게 FileNotFoundError.
     """
     if tier not in SUPPORTED_TIERS:
@@ -864,7 +817,7 @@ def run_batch_inference(
             )
 
     resolved_ckpt_dir = resolve_checkpoint_dir(eff_ckpt_dir)
-    artifacts = load_inference_artifacts(checkpoint_dir=resolved_ckpt_dir, track=track)
+    artifacts = load_inference_artifacts(checkpoint_dir=resolved_ckpt_dir)
 
     if tier == "tier1b" and artifacts.tier1b is None:
         raise FileNotFoundError(
@@ -875,19 +828,61 @@ def run_batch_inference(
         station_master_path=station_master_path,
         calendar_master_path=calendar_master_path,
     )
+
+    use_tier1b = (
+        tier != "tier0"
+        and artifacts.tier1b is not None
+        and resolved_history_path is not None
+    )
+
+    history_df: pl.DataFrame | None = None
+    max_actual_date: date | None = None
+    max_end_date: date | None = None
+    if use_tier1b:
+        assert resolved_history_path is not None
+        history_df = pl.read_parquet(resolved_history_path)
+        max_actual_raw = history_df["date"].max() if len(history_df) > 0 else None
+        if not isinstance(max_actual_raw, date):
+            raise ValueError(
+                f"과거 실적 파일에 유효한 실적 날짜가 없습니다: {resolved_history_path}"
+            )
+        max_actual_date = max_actual_raw
+        max_end_date = max_actual_date + timedelta(days=artifacts.max_gap_days)
+
+    range_end: date | str | None = end_date
+    if max_end_date is not None and end_date is None and days is None:
+        cal_max_raw = df_cal["date"].max()
+        assert isinstance(cal_max_raw, date)
+        range_end = min(max_end_date, cal_max_raw)
+        range_start = _parse_date_arg(start_date, "start_date") or (
+            reference_today if reference_today is not None else datetime.now(KST).date()
+        )
+        if range_end < range_start:
+            raise ValueError(
+                f"마지막 실적일({max_actual_date})과 실적 공백 한도({artifacts.max_gap_days}일)로 "
+                f"정한 예측 종료일({range_end.isoformat()})이 시작일({range_start.isoformat()})보다 "
+                "앞섭니다. 실적 동기화 상태를 확인하세요."
+            )
+
     eff_start, eff_end = resolve_prediction_date_range(
         df_cal,
         start_date=start_date,
-        end_date=end_date,
+        end_date=range_end,
         days=days,
         reference_today=reference_today,
     )
+    if max_end_date is not None and eff_end > max_end_date:
+        raise ValueError(
+            f"요청 종료일({eff_end.isoformat()})이 마지막 실적일({max_actual_date}) 기준 "
+            f"실적 공백 한도({artifacts.max_gap_days}일)로 정한 최대 예측일"
+            f"({max_end_date.isoformat()})을 넘습니다. 종료일을 줄이거나 tier='tier0'을 지정하세요."
+        )
 
     logger.info("=" * 60)
-    logger.info("부산 지하철 혼잡도 2-Tier Gap-Safe 배치 추론 시작")
-    logger.info(f"   - 디바이스: {DEVICE}")
+    logger.info("부산 지하철 혼잡도 2-Tier 배치 추론 시작")
     logger.info(
-        f"   - 추론 트랙/티어: track={track}, tier={tier}, gap_limit={artifacts.gap_days}일"
+        f"   - 추론 티어: tier={tier}, 실적 공백 한도={artifacts.max_gap_days}일, "
+        f"마지막 실적일={max_actual_date}"
     )
     logger.info(f"   - 모델 버전: {artifacts.model_version}")
     logger.info(
@@ -907,36 +902,18 @@ def run_batch_inference(
     n_rows = len(target_df)
     pred_final = np.zeros(n_rows, dtype=np.float32)
     tier1b_rows = 0
+    two_year_rows = 0
     tier0_fallback_rows = n_rows
-    max_actual_date: date | None = None
     max_gap_days: int | None = None
-
-    use_tier1b = (
-        tier != "tier0"
-        and artifacts.tier1b is not None
-        and resolved_history_path is not None
-    )
 
     result_source_df = target_df
     if use_tier1b:
-        assert artifacts.tier1b is not None and resolved_history_path is not None
-        history_df = pl.read_parquet(resolved_history_path)
-        if artifacts.tier1b.day_ahead_bundle is not None:
-            trained_stns: set[int] | None = set(
-                artifacts.tier1b.day_ahead_bundle.station_ids
-            )
-        elif artifacts.profile_encoder.station_means is not None:
-            trained_stns = {
-                int(s)
-                for s in artifacts.profile_encoder.station_means["station_id"].to_list()
-            }
-        else:
-            trained_stns = None
-        enriched_df, max_actual_date = attach_inference_gap_safe_features(
+        assert artifacts.tier1b is not None and history_df is not None
+        enriched_df, _ = attach_inference_same_week_features(
             target_grid_df=target_df,
             history_df=history_df,
-            trained_station_ids=trained_stns,
-            gap_days=artifacts.gap_days,
+            trained_station_ids=_trained_station_ids(artifacts.profile_encoder),
+            max_gap_days=artifacts.max_gap_days,
             date_col="target_date",
             hour_col="target_hour",
         )
@@ -945,34 +922,34 @@ def run_batch_inference(
         max_gap_days = int(max_gap_raw) if max_gap_raw is not None else None
         eligible_mask = enriched_df["_tier1b_eligible"].to_numpy()
         tier1b_rows = int(eligible_mask.sum())
+        two_year_rows = int(
+            enriched_df.filter(
+                pl.col("_tier1b_eligible") & (pl.col("_history_years") == 2)
+            ).height
+        )
         tier0_fallback_rows = n_rows - tier1b_rows
 
         if tier == "tier1b" and tier0_fallback_rows > 0:
             raise ValueError(
                 f"tier='tier1b' 강제 추론 불가: 전체 {n_rows:,}행 중 {tier0_fallback_rows:,}행이 "
-                f"공백 한도({artifacts.gap_days}일, max_gap={max_gap_days}일) 또는 전년 동기 실적 결측으로 "
-                "비적격합니다."
+                f"같은 요일 1·2년 전 실적 결측 또는 미학습 역으로 비적격합니다."
             )
 
         if tier1b_rows > 0:
-            t1_df = enriched_df.filter(pl.col("_tier1b_eligible"))
             pred_final[eligible_mask] = _predict_with_tier(
-                artifacts.tier1b, t1_df, track=track, history_df=history_df
+                artifacts.tier1b, enriched_df.filter(pl.col("_tier1b_eligible"))
             )
         if tier0_fallback_rows > 0:
-            t0_df = enriched_df.filter(~pl.col("_tier1b_eligible"))
             pred_final[~eligible_mask] = _predict_with_tier(
-                artifacts.tier0, t0_df, track=track, history_df=None
+                artifacts.tier0, enriched_df.filter(~pl.col("_tier1b_eligible"))
             )
     else:
-        pred_final = _predict_with_tier(
-            artifacts.tier0, target_df, track=track, history_df=None
-        )
+        pred_final = _predict_with_tier(artifacts.tier0, target_df)
 
     fallback_ratio = float(tier0_fallback_rows / n_rows) if n_rows > 0 else 0.0
     logger.info(
-        f"티어 라우팅 결과: Tier 1b={tier1b_rows:,}행, Tier 0 폴백={tier0_fallback_rows:,}행 "
-        f"(fallback_ratio={fallback_ratio:.2%})"
+        f"티어 라우팅 결과: Tier 1b={tier1b_rows:,}행(2년 전 실적 사용 {two_year_rows:,}행), "
+        f"Tier 0 폴백={tier0_fallback_rows:,}행 (fallback_ratio={fallback_ratio:.2%})"
     )
 
     generated_at_utc = datetime.now(timezone.utc).replace(microsecond=0)
@@ -1018,7 +995,6 @@ def run_batch_inference(
         "mode": "predict",
         "status": "ok",
         "feature_set": OPERATIONAL_FEATURE_SET,
-        "track": track,
         "tier": tier,
         "model_version": artifacts.model_version,
         "start_date": eff_start.isoformat(),
@@ -1026,9 +1002,10 @@ def run_batch_inference(
         "station_count": int(len(df_stn)),
         "row_count": int(len(df_predictions)),
         "tier1b_rows": tier1b_rows,
+        "tier1b_two_year_rows": two_year_rows,
         "tier0_fallback_rows": tier0_fallback_rows,
         "fallback_ratio": round(fallback_ratio, 6),
-        "gap_days_limit": artifacts.gap_days,
+        "gap_days_limit": artifacts.max_gap_days,
         "max_actual_date": max_actual_date.isoformat() if max_actual_date else None,
         "max_gap_days": max_gap_days,
         "output_path": str(saved_path),

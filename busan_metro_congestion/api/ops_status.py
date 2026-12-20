@@ -73,12 +73,10 @@ def _primary_metrics(metrics: dict[str, Any]) -> dict[str, float] | None:
     tiers = metrics.get("tiers")
     block: Any = None
     if isinstance(tiers, dict) and isinstance(tiers.get(primary), dict):
-        block = tiers[primary].get("accurate_track_ensemble")
+        block = tiers[primary].get("ensemble")
     if not isinstance(block, dict):
         models = metrics.get("models")
-        block = (
-            models.get("accurate_track_ensemble") if isinstance(models, dict) else None
-        )
+        block = models.get("ensemble") if isinstance(models, dict) else None
     if not isinstance(block, dict):
         return None
     picked = {

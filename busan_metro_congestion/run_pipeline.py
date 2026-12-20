@@ -1,8 +1,9 @@
 """
-공백기 내성 2-Tier 운영 E2E 배치 학습 및 추론 파이프라인 실행 진입점
+2-Tier 운영 E2E 배치 학습 및 추론 파이프라인 실행 진입점
 
-- Tier 1b (Main): GAP_DAYS=77일(11주) 공백 내성 + 전년 동기(YoY) 피처(29종) + 듀얼 채널 Seq2Seq LSTM
-- Tier 0 (Fallback): 과거 실적 래그 0개, 학습셋 OOF 역별 기저 프로파일(15종) + Day-Ahead Bi-LSTM
+- Tier 1b (Main): 달력 13종 + 역별 평균 프로파일 2종 + 같은 요일 1년 전 실적 3종(18종),
+  Random Forest + LightGBM 결합. 예측 시 1년 전 실적이 공개되지 않은 날은 2년 전 실적을 같은 자리에 사용
+- Tier 0 (Fallback): 과거 실적 없이 달력 + 학습셋 OOF 역별 평균 프로파일(15종), Random Forest + LightGBM 결합
 - Champion vs Challenger 결정론적 3구간 승격 게이트(eval_comparison.json) 및 원자적 체크포인트 교체
 """
 
@@ -29,7 +30,6 @@ from scipy.optimize import minimize
 from busan_metro_congestion.config import (
     ARTIFACTS_DIR,
     CONFIGS_DIR,
-    DEVICE,
     FEATURES_DATA_DIR,
     set_seed,
 )
@@ -39,11 +39,6 @@ from busan_metro_congestion.modeling.baseline import (
     split_by_date_range,
     split_time_series,
     validate_date_interval_yearly,
-)
-from busan_metro_congestion.modeling.day_ahead_net import (
-    DayAheadBundle,
-    fit_day_ahead_bundle,
-    predict_day_ahead_bundle,
 )
 from busan_metro_congestion.modeling.ensemble import blend_fast_track
 from busan_metro_congestion.modeling.metrics import evaluate_predictions
@@ -66,15 +61,19 @@ from busan_metro_congestion.modeling.promotion_gate import (
 )
 from busan_metro_congestion.preprocess.features import run_feature_pipeline
 from busan_metro_congestion.preprocess.gap_safe import (
-    GAP_SAFE_HISTORY_FEATURES,
-    MIN_TIER1B_HISTORY_DAYS,
+    KEYS,
     PROFILE_FEATURES,
     TARGET_COL,
     TIER0_FEATURES,
-    TIER1B_FEATURES,
     StationProfileEncoder,
     add_day_type,
-    add_gap_safe_features,
+)
+from busan_metro_congestion.preprocess.same_week import (
+    MAIN_TIER_FEATURES,
+    MAX_HISTORY_GAP_DAYS,
+    MIN_MAIN_TIER_HISTORY_DAYS,
+    SAME_WEEK_FEATURES,
+    add_same_week_features,
 )
 from busan_metro_congestion.preprocess.subway import StationTargetEncoder
 
@@ -109,8 +108,8 @@ def _require_key(cfg: dict[str, Any], key: str, section: str) -> Any:
 
 def _resolve_tier_configs(
     model_cfg: dict[str, Any], tier_name: str
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """model.<tier_name> 아래의 lightgbm, random_forest, day_ahead 설정을 엄격 추출합니다."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """model.<tier_name> 아래의 lightgbm, random_forest 설정을 엄격 추출합니다."""
     tier_cfg = model_cfg.get(tier_name)
     if not isinstance(tier_cfg, dict):
         raise ValueError(
@@ -118,14 +117,23 @@ def _resolve_tier_configs(
         )
     lgb_cfg = tier_cfg.get("lightgbm")
     rf_cfg = tier_cfg.get("random_forest")
-    da_cfg = tier_cfg.get("day_ahead")
     if not isinstance(lgb_cfg, dict):
         raise ValueError(f"'model.{tier_name}.lightgbm' 섹션이 누락되었습니다.")
     if not isinstance(rf_cfg, dict):
         raise ValueError(f"'model.{tier_name}.random_forest' 섹션이 누락되었습니다.")
-    if not isinstance(da_cfg, dict):
-        raise ValueError(f"'model.{tier_name}.day_ahead' 섹션이 누락되었습니다.")
-    return lgb_cfg, rf_cfg, da_cfg
+    return lgb_cfg, rf_cfg
+
+
+def _resolve_max_gap_days(model_cfg: dict[str, Any]) -> int:
+    """주 모델이 같은 요일 실적을 쓸 수 있는 최대 실적 공백(model.max_gap_days)을 검증합니다."""
+    raw = _require_key(model_cfg, "max_gap_days", "model")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"'model.max_gap_days'는 정수여야 합니다: {raw!r}")
+    if not 1 <= raw <= MAX_HISTORY_GAP_DAYS:
+        raise ValueError(
+            f"'model.max_gap_days'는 1 이상 {MAX_HISTORY_GAP_DAYS} 이하여야 합니다: {raw}"
+        )
+    return raw
 
 
 def _make_temp_sibling(target_path: Path) -> Path:
@@ -146,11 +154,9 @@ def _save_checkpoints_atomic(
     profile_encoder: StationProfileEncoder,
     tier0_lgb: Any,
     tier0_rf: Any,
-    tier0_da: DayAheadBundle,
     manifest_payload: dict[str, Any],
     tier1b_lgb: Any | None = None,
     tier1b_rf: Any | None = None,
-    tier1b_da: DayAheadBundle | None = None,
 ) -> dict[str, Path]:
     """
     2-Tier 체크포인트·인코더·매니페스트를 임시 파일에 먼저 기록한 뒤
@@ -181,12 +187,7 @@ def _save_checkpoints_atomic(
         joblib.dump(tier0_rf, tmp_t0_rf)
         committed_keys.append("tier0_rf")
 
-        tmp_t0_da = _make_temp_sibling(paths["tier0_day_ahead"])
-        staged.append((tmp_t0_da, paths["tier0_day_ahead"]))
-        tier0_da.save(tmp_t0_da)
-        committed_keys.append("tier0_day_ahead")
-
-        if tier1b_lgb is not None and tier1b_rf is not None and tier1b_da is not None:
+        if tier1b_lgb is not None and tier1b_rf is not None:
             tmp_t1_lgb = _make_temp_sibling(paths["tier1b_lgbm"])
             staged.append((tmp_t1_lgb, paths["tier1b_lgbm"]))
             tier1b_lgb.booster_.save_model(str(tmp_t1_lgb))
@@ -196,11 +197,6 @@ def _save_checkpoints_atomic(
             staged.append((tmp_t1_rf, paths["tier1b_rf"]))
             joblib.dump(tier1b_rf, tmp_t1_rf)
             committed_keys.append("tier1b_rf")
-
-            tmp_t1_da = _make_temp_sibling(paths["tier1b_day_ahead"])
-            staged.append((tmp_t1_da, paths["tier1b_day_ahead"]))
-            tier1b_da.save(tmp_t1_da)
-            committed_keys.append("tier1b_day_ahead")
 
         tmp_manifest = _make_temp_sibling(paths["manifest"])
         staged.append((tmp_manifest, paths["manifest"]))
@@ -344,144 +340,132 @@ def _fit_predict_tier_trees(
     return lgb_model, rf_model, pred_lgb, pred_rf
 
 
-def _parse_da_cfg(
-    da_cfg: dict[str, Any],
-    seed: int,
-    is_tune: bool,
-    section: str = "day_ahead",
-) -> dict[str, Any]:
-    raw_seeds = _require_key(da_cfg, "seeds", section)
-    seeds = (seed,) if is_tune else tuple(int(s) for s in raw_seeds)
-    epoch_key = "tune_epochs" if is_tune else "final_epochs"
-    if epoch_key in da_cfg and da_cfg[epoch_key] is not None:
-        epochs = int(da_cfg[epoch_key])
-    else:
-        epochs = int(_require_key(da_cfg, "epochs", section))
-    return {
-        "hidden_dim": int(_require_key(da_cfg, "hidden_dim", section)),
-        "embedding_dim": int(_require_key(da_cfg, "embedding_dim", section)),
-        "num_layers": int(_require_key(da_cfg, "num_layers", section)),
-        "dropout": float(_require_key(da_cfg, "dropout", section)),
-        "lr": float(_require_key(da_cfg, "lr", section)),
-        "weight_decay": float(_require_key(da_cfg, "weight_decay", section)),
-        "epochs": epochs,
-        "batch_size": int(_require_key(da_cfg, "batch_size", section)),
-        "seeds": seeds,
-    }
-
-
 def _filter_tier1b_valid_rows(df: pl.DataFrame) -> pl.DataFrame:
-    """Tier 1b 필수 과거 실적 14종이 모두 비결측인 행만 필터링합니다."""
+    """Tier 1b 같은 요일 1년 전 실적 입력 3종이 모두 비결측인 행만 필터링합니다."""
     return df.filter(
-        pl.all_horizontal([pl.col(c).is_not_null() for c in GAP_SAFE_HISTORY_FEATURES])
+        pl.all_horizontal([pl.col(c).is_not_null() for c in SAME_WEEK_FEATURES])
     )
+
+
+def _two_year_lookup(df_features: pl.DataFrame) -> pl.DataFrame:
+    """평가 행마다 2년 전 같은 요일 실적 입력 3종(주 모델 입력 이름 + '__y2')을 조회 테이블로 만듭니다."""
+    return add_same_week_features(df_features, years=2).select(
+        *KEYS, *[pl.col(c).alias(f"{c}__y2") for c in SAME_WEEK_FEATURES]
+    )
+
+
+def _blend_trees(
+    lgb_model: Any, rf_model: Any, X: np.ndarray, weights: dict[str, float]
+) -> np.ndarray:
+    pred_lgb = np.clip(np.asarray(lgb_model.predict(X), dtype=np.float64), 0.0, None)
+    pred_rf = np.clip(
+        np.asarray(rf_model.predict(X, chunk_size=100_000), dtype=np.float64),
+        0.0,
+        None,
+    )
+    return np.clip(
+        blend_fast_track(
+            pred_rf, pred_lgb, w_rf=weights["w_rf"], w_lgb=weights["w_lgb"]
+        ),
+        0.0,
+        None,
+    )
+
+
+def _evaluate_two_year_inputs(
+    ho_test: pl.DataFrame,
+    two_year_lookup: pl.DataFrame,
+    lgb_model: Any,
+    rf_model: Any,
+    weights: dict[str, float],
+) -> dict[str, Any] | None:
+    """
+    홀드아웃 행의 1년 전 실적 자리에 2년 전 실적을 넣어, 1년 넘게 앞선 예측에서
+    주 모델이 받는 입력 조건의 정확도를 평가합니다(2년 전 실적이 있는 행만 사용).
+    """
+    swapped = (
+        ho_test.drop(SAME_WEEK_FEATURES)
+        .join(two_year_lookup, on=KEYS, how="inner")
+        .rename({f"{c}__y2": c for c in SAME_WEEK_FEATURES})
+        .pipe(_filter_tier1b_valid_rows)
+    )
+    if len(swapped) < 24:
+        return None
+    X = np.ascontiguousarray(
+        swapped.select(MAIN_TIER_FEATURES).to_numpy(), dtype=np.float32
+    )
+    pred = _blend_trees(lgb_model, rf_model, X, weights)
+    metrics = evaluate_predictions(
+        swapped[TARGET_COL].to_numpy().astype(np.float64),
+        pred,
+        hours=swapped["hour"].to_numpy(),
+    )
+    return {**metrics, "row_count": int(len(swapped))}
 
 
 def _train_and_eval_tier(
     tier_name: str,
-    nn_mode: str,
     feature_cols: list[str],
     tr_df: pl.DataFrame,
     val_df: pl.DataFrame,
     ho_train: pl.DataFrame,
     ho_test: pl.DataFrame,
-    history_df: pl.DataFrame | None,
-    gap_days: int,
     lgb_cfg: dict[str, Any],
     rf_cfg: dict[str, Any],
-    da_cfg: dict[str, Any],
     seed: int,
+    two_year_lookup: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
     """단일 티어(tier0 또는 tier1b)에 대해 검증 가중치 탐색 + 홀드아웃 학습/평가를 수행합니다."""
-    # 1) 검증 분할에서 가중치 탐색
+    # 1) 검증 분할에서 Random Forest·LightGBM 결합 가중치 탐색
     y_val = val_df[TARGET_COL].to_numpy().astype(np.float64)
     _, _, val_lgb, val_rf = _fit_predict_tier_trees(
         tr_df, val_df, feature_cols, lgb_cfg, rf_cfg, seed=seed, tier_name=tier_name
     )
     assert val_lgb is not None and val_rf is not None
     w_rf, w_lgb = _optimize_two_weights_rmse(y_val, val_rf, val_lgb)
-    val_fast = blend_fast_track(val_rf, val_lgb, w_rf=w_rf, w_lgb=w_lgb)
-
-    tune_da_kwargs = _parse_da_cfg(
-        da_cfg, seed=seed, is_tune=True, section=f"model.{tier_name}.day_ahead"
-    )
-    da_tune = fit_day_ahead_bundle(
-        tr_df,
-        mode=nn_mode,
-        history_df=history_df,
-        gap_days=gap_days,
-        device=DEVICE,
-        **tune_da_kwargs,
-    )
-    val_nn = predict_day_ahead_bundle(
-        da_tune, val_df, history_df=history_df, device=DEVICE
-    )
-    w_fast, w_nn = _optimize_two_weights_rmse(y_val, val_fast, val_nn)
+    weights = {"w_rf": w_rf, "w_lgb": w_lgb}
 
     # 2) 홀드아웃 학습 및 평가
     y_test = ho_test[TARGET_COL].to_numpy().astype(np.float64)
     hours_test = ho_test["hour"].to_numpy()
-    dates_test = ho_test["date"].to_numpy()
-    stns_test = ho_test["station_id"].to_numpy()
-    hol_test = ho_test["is_holiday"].to_numpy()
 
     ho_lgb, ho_rf, pred_lgb, pred_rf = _fit_predict_tier_trees(
         ho_train, ho_test, feature_cols, lgb_cfg, rf_cfg, seed=seed, tier_name=tier_name
     )
     assert pred_lgb is not None and pred_rf is not None
-    pred_fast = np.clip(
+    pred_ens = np.clip(
         blend_fast_track(pred_rf, pred_lgb, w_rf=w_rf, w_lgb=w_lgb), 0.0, None
     )
 
-    final_da_kwargs = _parse_da_cfg(
-        da_cfg, seed=seed, is_tune=False, section=f"model.{tier_name}.day_ahead"
-    )
-    ho_da = fit_day_ahead_bundle(
-        ho_train,
-        mode=nn_mode,
-        history_df=history_df,
-        gap_days=gap_days,
-        device=DEVICE,
-        **final_da_kwargs,
-    )
-    pred_nn = predict_day_ahead_bundle(
-        ho_da, ho_test, history_df=history_df, device=DEVICE
-    )
-    pred_acc = np.clip(w_fast * pred_fast + w_nn * pred_nn, 0.0, None)
-
-    metrics = {
+    metrics: dict[str, Any] = {
         "lightgbm": evaluate_predictions(y_test, pred_lgb, hours=hours_test),
         "random_forest": evaluate_predictions(y_test, pred_rf, hours=hours_test),
-        "day_ahead_lstm": evaluate_predictions(y_test, pred_nn, hours=hours_test),
-        "fast_track_ensemble": evaluate_predictions(
-            y_test, pred_fast, hours=hours_test
-        ),
-        "accurate_track_ensemble": evaluate_predictions(
-            y_test, pred_acc, hours=hours_test
-        ),
+        "ensemble": evaluate_predictions(y_test, pred_ens, hours=hours_test),
     }
+    if two_year_lookup is not None:
+        metrics["ensemble_two_years_ago"] = _evaluate_two_year_inputs(
+            ho_test, two_year_lookup, ho_lgb, ho_rf, weights
+        )
     diagnostics = compute_eval_diagnostics(
         y_true=y_test,
-        y_pred=pred_acc,
-        dates=dates_test,
+        y_pred=pred_ens,
+        dates=ho_test["date"].to_numpy(),
         hours=hours_test,
-        station_ids=stns_test,
-        is_holiday=hol_test,
+        station_ids=ho_test["station_id"].to_numpy(),
+        is_holiday=ho_test["is_holiday"].to_numpy(),
     )
+    far = metrics.get("ensemble_two_years_ago")
     logger.info(
         f"[{tier_name}] Hold-out RMSE | RF={metrics['random_forest']['rmse']:.2f}, "
-        f"LGB={metrics['lightgbm']['rmse']:.2f}, Fast={metrics['fast_track_ensemble']['rmse']:.2f}, "
-        f"LSTM={metrics['day_ahead_lstm']['rmse']:.2f}, Accurate={metrics['accurate_track_ensemble']['rmse']:.2f}"
+        f"LGB={metrics['lightgbm']['rmse']:.2f}, Ensemble={metrics['ensemble']['rmse']:.2f}"
+        + (f", 2년 전 실적 입력={far['rmse']:.2f}" if far else "")
     )
     return {
-        "weights": {
-            "fast_track": {"w_rf": w_rf, "w_lgb": w_lgb},
-            "accurate_track": {"w_fast": w_fast, "w_nn": w_nn},
-        },
+        "weights": weights,
         "metrics": metrics,
         "diagnostics": diagnostics,
-        "ho_pred_acc": pred_acc,
-        "ho_models": {"lgbm": ho_lgb, "rf": ho_rf, "day_ahead": ho_da},
+        "ho_pred": pred_ens,
+        "ho_models": {"lgbm": ho_lgb, "rf": ho_rf},
     }
 
 
@@ -495,18 +479,18 @@ def _sha256_file(path: Path) -> str:
 
 
 def _load_existing_champion_metrics(metrics_file: Path) -> dict[str, float] | None:
-    """기존 Champion metrics.json에서 primary tier Accurate-Track 지표를 로드합니다."""
+    """기존 Champion metrics.json에서 primary tier 결합 모델(ensemble) 지표를 로드합니다."""
     if not metrics_file.exists():
         return None
     try:
         payload = json.loads(metrics_file.read_text(encoding="utf-8"))
         primary = payload.get("primary_tier")
         if primary and primary in payload.get("tiers", {}):
-            acc = payload["tiers"][primary].get("accurate_track_ensemble")
+            acc = payload["tiers"][primary].get("ensemble")
             if isinstance(acc, dict) and "rmse" in acc:
                 return acc
         models = payload.get("models", {})
-        acc = models.get("accurate_track_ensemble")
+        acc = models.get("ensemble")
         if isinstance(acc, dict) and "rmse" in acc:
             return acc
     except Exception:
@@ -525,14 +509,12 @@ def _evaluate_existing_champion(
     metrics_file: Path,
     primary_tier: str,
     eval_raw_df: pl.DataFrame,
-    challenger_pred_acc: np.ndarray,
+    challenger_pred: np.ndarray,
     history_df: pl.DataFrame,
     *,
-    primary_weights: dict[str, Any] | None = None,
+    primary_weights: dict[str, float] | None = None,
     primary_lgb_cfg: dict[str, Any] | None = None,
     primary_rf_cfg: dict[str, Any] | None = None,
-    primary_da_cfg: dict[str, Any] | None = None,
-    gap_days: int = 77,
     seed: int = 42,
     custom_range_used: bool = False,
     min_unseen_rows: int = 24,
@@ -541,7 +523,8 @@ def _evaluate_existing_champion(
     기존 Champion 체크포인트의 학습 말일(train_date_range.max_date) 이후 미관측 구간이
     충분히 존재하면, 동일 학습 컷오프(`date <= champ_train_max`)와 동일 미관측 평가 구간
     (`date > champ_train_max`)에서 Champion과 Challenger를 1:1 공정 재평가한다.
-    미관측 구간이 부족하면 Champion 인샘플 누출을 막기 위해 metrics.json 기준선으로 폴백한다.
+    미관측 구간이 부족하거나 Champion 체크포인트를 현재 계약으로 읽을 수 없으면
+    metrics.json 기준선으로 폴백한다.
     """
     try:
         resolved_ckpt_dir = resolve_checkpoint_dir(ckpt_dir)
@@ -555,9 +538,7 @@ def _evaluate_existing_champion(
 
     if manifest_path.exists() and len(eval_raw_df) > 0:
         try:
-            champ = load_inference_artifacts(
-                checkpoint_dir=resolved_ckpt_dir, track="accurate"
-            )
+            champ = load_inference_artifacts(checkpoint_dir=resolved_ckpt_dir)
             champ_max_raw = (champ.manifest.get("train_date_range") or {}).get(
                 "max_date"
             )
@@ -572,6 +553,10 @@ def _evaluate_existing_champion(
                 if primary_tier == "tier1b" and champ.tier1b is not None
                 else champ.tier0
             )
+            feat_cols = (
+                MAIN_TIER_FEATURES if primary_tier == "tier1b" else TIER0_FEATURES
+            )
+            need_t1_rows = primary_tier == "tier1b" or champ_tier.tier_name == "tier1b"
             unseen_with_chal: pl.DataFrame = pl.DataFrame()
             reval_train_cutoff: str | None = None
 
@@ -581,7 +566,6 @@ def _evaluate_existing_champion(
                 and primary_weights is not None
                 and primary_lgb_cfg is not None
                 and primary_rf_cfg is not None
-                and primary_da_cfg is not None
             ):
                 reval_tr_raw = history_df.filter(pl.col("date") <= champ_train_max)
                 reval_te_raw = history_df.filter(pl.col("date") > champ_train_max)
@@ -590,9 +574,6 @@ def _evaluate_existing_champion(
                         reval_tr_raw, reval_te_raw, seed=seed
                     )
                     assert rv_te_enc is not None
-                    need_t1_rows = (
-                        primary_tier == "tier1b" or champ_tier.tier_name == "tier1b"
-                    )
                     rv_tr_fit = (
                         _filter_tier1b_valid_rows(rv_tr_enc)
                         if primary_tier == "tier1b"
@@ -604,14 +585,6 @@ def _evaluate_existing_champion(
                         else rv_te_enc
                     )
                     if len(rv_tr_fit) >= 24 and len(rv_te_fit) >= min_unseen_rows:
-                        feat_cols = (
-                            TIER1B_FEATURES
-                            if primary_tier == "tier1b"
-                            else TIER0_FEATURES
-                        )
-                        nn_mode = (
-                            "gap77_yoy" if primary_tier == "tier1b" else "zero_lag"
-                        )
                         _, _, rv_lgb, rv_rf = _fit_predict_tier_trees(
                             rv_tr_fit,
                             rv_te_fit,
@@ -622,50 +595,20 @@ def _evaluate_existing_champion(
                             tier_name=primary_tier,
                         )
                         assert rv_lgb is not None and rv_rf is not None
-                        fast_w = primary_weights["fast_track"]
-                        acc_w = primary_weights["accurate_track"]
-                        rv_fast = np.clip(
+                        rv_pred = np.clip(
                             blend_fast_track(
                                 rv_rf,
                                 rv_lgb,
-                                w_rf=float(fast_w["w_rf"]),
-                                w_lgb=float(fast_w["w_lgb"]),
+                                w_rf=float(primary_weights["w_rf"]),
+                                w_lgb=float(primary_weights["w_lgb"]),
                             ),
-                            0.0,
-                            None,
-                        )
-                        rv_da_kwargs = _parse_da_cfg(
-                            primary_da_cfg,
-                            seed=seed,
-                            is_tune=False,
-                            section=f"model.{primary_tier}.day_ahead",
-                        )
-                        rv_da = fit_day_ahead_bundle(
-                            rv_tr_fit,
-                            mode=nn_mode,
-                            history_df=reval_tr_raw
-                            if primary_tier == "tier1b"
-                            else None,
-                            gap_days=gap_days,
-                            device=DEVICE,
-                            **rv_da_kwargs,
-                        )
-                        rv_nn = predict_day_ahead_bundle(
-                            rv_da,
-                            rv_te_fit,
-                            history_df=history_df if primary_tier == "tier1b" else None,
-                            device=DEVICE,
-                        )
-                        rv_pred_acc = np.clip(
-                            float(acc_w["w_fast"]) * rv_fast
-                            + float(acc_w["w_nn"]) * rv_nn,
                             0.0,
                             None,
                         )
                         unseen_with_chal = rv_te_fit.with_columns(
                             pl.Series(
                                 "_challenger_pred",
-                                np.asarray(rv_pred_acc, dtype=np.float64),
+                                np.asarray(rv_pred, dtype=np.float64),
                             )
                         )
                         reval_train_cutoff = champ_train_max.isoformat()
@@ -673,7 +616,7 @@ def _evaluate_existing_champion(
                 eval_with_chal = eval_raw_df.with_columns(
                     pl.Series(
                         "_challenger_pred",
-                        np.asarray(challenger_pred_acc, dtype=np.float64),
+                        np.asarray(challenger_pred, dtype=np.float64),
                     )
                 )
                 unseen_with_chal = eval_with_chal.filter(
@@ -699,14 +642,7 @@ def _evaluate_existing_champion(
                 stns_arr = champ_eval_df["station_id"].to_numpy()
                 hol_arr = champ_eval_df["is_holiday"].to_numpy()
 
-                y_champ = _predict_with_tier(
-                    champ_tier,
-                    champ_eval_df,
-                    track="accurate",
-                    history_df=history_df if champ_tier.tier_name == "tier1b" else None,
-                    date_col="date",
-                    hour_col="hour",
-                )
+                y_champ = _predict_with_tier(champ_tier, champ_eval_df)
                 champ_diag = compute_eval_diagnostics(
                     y_true=y_true,
                     y_pred=y_champ,
@@ -792,7 +728,6 @@ def run_predict_pipeline(
     start_date: date | str | None = None,
     end_date: date | str | None = None,
     days: int | None = None,
-    track: str = "accurate",
     tier: str = "auto",
     checkpoint_dir: Path | str | None = None,
     output_path: Path | str | None = None,
@@ -803,7 +738,7 @@ def run_predict_pipeline(
     calendar_master_path: Path | str | None = None,
     reference_today: date | None = None,
 ) -> dict[str, Any]:
-    """2-Tier Gap-Safe 학습 체크포인트 기반 운영 배치 추론 파이프라인 실행 함수."""
+    """2-Tier 학습 체크포인트 기반 운영 배치 추론 파이프라인 실행 함수."""
     cfg = config_dict or {}
     seed = int(cfg.get("project", {}).get("seed", 42))
     eff_output_path = output_path
@@ -814,7 +749,6 @@ def run_predict_pipeline(
         start_date=start_date,
         end_date=end_date,
         days=days,
-        track=track,
         tier=tier,
         checkpoint_dir=checkpoint_dir,
         output_path=eff_output_path,
@@ -845,10 +779,10 @@ def run_pipeline(
     **predict_kwargs: Any,
 ) -> dict[str, Any]:
     """
-    부산 지하철 혼잡도 예측 2-Tier Gap-Safe 운영 E2E 파이프라인 실행 함수.
+    부산 지하철 혼잡도 예측 2-Tier 운영 E2E 파이프라인 실행 함수.
 
     모드:
-    - 'train': 운영 피처 전처리, Tier 0(Zero-Lag) + Tier 1b(Gap-Safe 77d+YoY) 동시 학습·평가,
+    - 'train': 운영 피처 전처리, Tier 0(달력+프로파일) + Tier 1b(+같은 요일 1년 전 실적) 동시 학습·평가,
                승격 게이트 진단(eval_comparison.json) 및 체크포인트 원자적 교체
     - 'predict': 2-Tier 행별 자동 라우팅 배치 추론 및 Parquet 산출물 원자적 교체
     """
@@ -903,22 +837,20 @@ def run_pipeline(
     seed = int(_require_key(project_cfg, "seed", "project"))
     set_seed(seed)
 
-    gap_days: int = 0
+    max_gap_days: int = 0
     t0_lgb_cfg: dict[str, Any] = {}
     t0_rf_cfg: dict[str, Any] = {}
-    t0_da_cfg: dict[str, Any] = {}
     t1_lgb_cfg: dict[str, Any] = {}
     t1_rf_cfg: dict[str, Any] = {}
-    t1_da_cfg: dict[str, Any] = {}
     max_degr_ratio = DEFAULT_MAX_RMSE_DEGRADATION_RATIO
 
     if step != "preprocess":
         model_cfg = cfg.get("model")
         if not isinstance(model_cfg, dict):
             raise ValueError("설정 파일(config.yaml)에 'model' 섹션이 누락되었습니다.")
-        gap_days = int(_require_key(model_cfg, "gap_days", "model"))
-        t0_lgb_cfg, t0_rf_cfg, t0_da_cfg = _resolve_tier_configs(model_cfg, "tier0")
-        t1_lgb_cfg, t1_rf_cfg, t1_da_cfg = _resolve_tier_configs(model_cfg, "tier1b")
+        max_gap_days = _resolve_max_gap_days(model_cfg)
+        t0_lgb_cfg, t0_rf_cfg = _resolve_tier_configs(model_cfg, "tier0")
+        t1_lgb_cfg, t1_rf_cfg = _resolve_tier_configs(model_cfg, "tier1b")
         max_degr_ratio = float(
             cfg.get("promotion_gate", {}).get(
                 "max_rmse_degradation_ratio", DEFAULT_MAX_RMSE_DEGRADATION_RATIO
@@ -926,10 +858,11 @@ def run_pipeline(
         )
 
     logger.info("=" * 60)
-    logger.info("부산 지하철 혼잡도 2-Tier Gap-Safe 운영 파이프라인 시작")
-    logger.info(f"   - 실행 디바이스: {DEVICE}")
+    logger.info("부산 지하철 혼잡도 2-Tier 운영 파이프라인 시작")
     if step != "preprocess":
-        logger.info(f"   - 공백기 허용 한도: {gap_days}일 (Tier 1b + Tier 0 폴백)")
+        logger.info(
+            f"   - 주 모델 실적 공백 한도: {max_gap_days}일 (Tier 1b + Tier 0 폴백)"
+        )
     logger.info(f"   - 실행 단계: {step}")
     logger.info("=" * 60)
 
@@ -955,8 +888,9 @@ def run_pipeline(
         logger.info("전처리 단계가 완료되었습니다. (--step preprocess)")
         return {"df_features": df_features}
 
-    # [2/4] 시계열 분할 및 Gap-Safe 피처 준비
-    df_enriched = add_gap_safe_features(add_day_type(df_features), gap_days=gap_days)
+    # [2/4] 시계열 분할 및 같은 요일 1년 전 실적 입력 준비
+    df_enriched = add_same_week_features(add_day_type(df_features), years=1)
+    two_year_lookup = _two_year_lookup(df_enriched)
     custom_range_used = bool(train_start and train_end and val_start and val_end)
 
     if custom_range_used:
@@ -1003,20 +937,16 @@ def run_pipeline(
     )
     assert ho_test is not None
 
-    # [3/4] Tier 0 (Zero-Lag, 상시 학습) + Tier 1b (Gap-Safe 77d+YoY, 충분한 이력 존재 시 학습)
+    # [3/4] Tier 0 (달력+프로파일, 상시 학습) + Tier 1b (+같은 요일 1년 전 실적, 충분한 이력 존재 시 학습)
     tier0_eval = _train_and_eval_tier(
         tier_name="tier0",
-        nn_mode="zero_lag",
         feature_cols=TIER0_FEATURES,
         tr_df=tr_df,
         val_df=val_enc,
         ho_train=ho_train,
         ho_test=ho_test,
-        history_df=None,
-        gap_days=gap_days,
         lgb_cfg=t0_lgb_cfg,
         rf_cfg=t0_rf_cfg,
-        da_cfg=t0_da_cfg,
         seed=seed,
     )
 
@@ -1031,7 +961,7 @@ def run_pipeline(
         date_span_days = (max_raw_d - min_raw_d).days + 1
 
     tier1b_available = (
-        date_span_days >= MIN_TIER1B_HISTORY_DAYS
+        date_span_days >= MIN_MAIN_TIER_HISTORY_DAYS
         and len(t1_tr) >= 24
         and len(t1_val) >= 24
         and len(t1_ho_tr) >= 24
@@ -1043,26 +973,23 @@ def run_pipeline(
         try:
             tier1b_eval = _train_and_eval_tier(
                 tier_name="tier1b",
-                nn_mode="gap77_yoy",
-                feature_cols=TIER1B_FEATURES,
+                feature_cols=MAIN_TIER_FEATURES,
                 tr_df=t1_tr,
                 val_df=t1_val,
                 ho_train=t1_ho_tr,
                 ho_test=t1_ho_te,
-                history_df=df_enriched,
-                gap_days=gap_days,
                 lgb_cfg=t1_lgb_cfg,
                 rf_cfg=t1_rf_cfg,
-                da_cfg=t1_da_cfg,
                 seed=seed,
+                two_year_lookup=two_year_lookup,
             )
         except ValueError as exc:
             logger.warning(f"Tier 1b 학습 스킵 (Tier 0 폴백 전용으로 진행): {exc}")
             tier1b_available = False
     else:
         logger.info(
-            f"데이터 기간({date_span_days}일)이 Tier 1b 최소 요건({MIN_TIER1B_HISTORY_DAYS}일) 미만이라 "
-            "Tier 0(Zero-Lag) 모델만 학습합니다."
+            f"데이터 기간({date_span_days}일)이 Tier 1b 최소 요건({MIN_MAIN_TIER_HISTORY_DAYS}일) 미만이라 "
+            "Tier 0 모델만 학습합니다."
         )
 
     # [4/4] 운영 배포용 전체 기간 재학습 (날짜 미지정 시)
@@ -1071,10 +998,8 @@ def run_pipeline(
     deploy_prof_enc = ho_prof_enc
     deploy_t0_lgb = tier0_eval["ho_models"]["lgbm"]
     deploy_t0_rf = tier0_eval["ho_models"]["rf"]
-    deploy_t0_da = tier0_eval["ho_models"]["day_ahead"]
     deploy_t1_lgb = tier1b_eval["ho_models"]["lgbm"] if tier1b_eval else None
     deploy_t1_rf = tier1b_eval["ho_models"]["rf"] if tier1b_eval else None
-    deploy_t1_da = tier1b_eval["ho_models"]["day_ahead"] if tier1b_eval else None
 
     if not custom_range_used:
         logger.info(
@@ -1082,9 +1007,6 @@ def run_pipeline(
         )
         deploy_df, _, deploy_stn_enc, deploy_prof_enc = _apply_split_encoders(
             df_enriched, None, seed=seed
-        )
-        t0_final_da_kwargs = _parse_da_cfg(
-            t0_da_cfg, seed=seed, is_tune=False, section="model.tier0.day_ahead"
         )
         deploy_t0_lgb, deploy_t0_rf, _, _ = _fit_predict_tier_trees(
             deploy_df,
@@ -1095,35 +1017,15 @@ def run_pipeline(
             seed=seed,
             tier_name="tier0",
         )
-        deploy_t0_da = fit_day_ahead_bundle(
-            deploy_df,
-            mode="zero_lag",
-            history_df=None,
-            gap_days=gap_days,
-            device=DEVICE,
-            **t0_final_da_kwargs,
-        )
         if tier1b_available and tier1b_eval is not None:
-            t1_deploy_df = _filter_tier1b_valid_rows(deploy_df)
-            t1_final_da_kwargs = _parse_da_cfg(
-                t1_da_cfg, seed=seed, is_tune=False, section="model.tier1b.day_ahead"
-            )
             deploy_t1_lgb, deploy_t1_rf, _, _ = _fit_predict_tier_trees(
-                t1_deploy_df,
+                _filter_tier1b_valid_rows(deploy_df),
                 None,
-                TIER1B_FEATURES,
+                MAIN_TIER_FEATURES,
                 t1_lgb_cfg,
                 t1_rf_cfg,
                 seed=seed,
                 tier_name="tier1b",
-            )
-            deploy_t1_da = fit_day_ahead_bundle(
-                t1_deploy_df,
-                mode="gap77_yoy",
-                history_df=deploy_df,
-                gap_days=gap_days,
-                device=DEVICE,
-                **t1_final_da_kwargs,
             )
 
     # 승격 게이트 평가 및 영속화
@@ -1140,26 +1042,23 @@ def run_pipeline(
     primary_eval_df = t1_ho_te if primary_tier == "tier1b" else ho_test
     primary_lgb_cfg = t1_lgb_cfg if primary_tier == "tier1b" else t0_lgb_cfg
     primary_rf_cfg = t1_rf_cfg if primary_tier == "tier1b" else t0_rf_cfg
-    primary_da_cfg = t1_da_cfg if primary_tier == "tier1b" else t0_da_cfg
     champion_eval = _evaluate_existing_champion(
         ckpt_dir=ckpt_dir,
         metrics_file=metrics_file,
         primary_tier=primary_tier,
         eval_raw_df=primary_eval_df,
-        challenger_pred_acc=primary_eval["ho_pred_acc"],
+        challenger_pred=primary_eval["ho_pred"],
         history_df=df_enriched,
         primary_weights=primary_eval["weights"],
         primary_lgb_cfg=primary_lgb_cfg,
         primary_rf_cfg=primary_rf_cfg,
-        primary_da_cfg=primary_da_cfg,
-        gap_days=gap_days,
         seed=seed,
         custom_range_used=custom_range_used,
     )
     champion_metrics = champion_eval["metrics"]
     challenger_gate_metrics = (
         champion_eval["challenger_comparison_metrics"]
-        or primary_eval["metrics"]["accurate_track_ensemble"]
+        or primary_eval["metrics"]["ensemble"]
     )
     gate_result = evaluate_promotion_gate(
         challenger_metrics=challenger_gate_metrics,
@@ -1174,9 +1073,7 @@ def run_pipeline(
         base_out_dir / "runs", run_date=run_date_kst
     )
     project_version = str(cfg.get("project", {}).get("version", "0.2.0"))
-    model_version = (
-        f"{project_version}-gapsafe{gap_days}-{trained_at.strftime('%Y%m%dT%H%M%SZ')}"
-    )
+    model_version = f"{project_version}-sameweek{max_gap_days}-{trained_at.strftime('%Y%m%dT%H%M%SZ')}"
 
     min_d = deploy_df["date"].min() if "date" in deploy_df.columns else None
     max_d = deploy_df["date"].max() if "date" in deploy_df.columns else None
@@ -1195,17 +1092,15 @@ def run_pipeline(
             "hyperparameters": {
                 "lightgbm": t0_lgb_cfg,
                 "random_forest": t0_rf_cfg,
-                "day_ahead": t0_da_cfg,
             },
         },
         "tier1b": {
             "available": bool(tier1b_available and tier1b_eval is not None),
-            "selected_features": TIER1B_FEATURES,
+            "selected_features": MAIN_TIER_FEATURES,
             "weights": tier1b_eval["weights"] if tier1b_eval is not None else None,
             "hyperparameters": {
                 "lightgbm": t1_lgb_cfg,
                 "random_forest": t1_rf_cfg,
-                "day_ahead": t1_da_cfg,
             },
         },
     }
@@ -1213,7 +1108,7 @@ def run_pipeline(
     manifest_payload: dict[str, Any] = {
         "model_version": model_version,
         "feature_set": OPERATIONAL_FEATURE_SET,
-        "gap_days": gap_days,
+        "max_gap_days": max_gap_days,
         "primary_tier": primary_tier,
         "trained_at": trained_at.isoformat(),
         "run_date": run_date_str,
@@ -1237,7 +1132,7 @@ def run_pipeline(
         "run_index": train_run_idx,
         "run_dir": str(train_run_dir),
         "primary_tier": primary_tier,
-        "gap_days": gap_days,
+        "max_gap_days": max_gap_days,
         "comparison_mode": champion_eval["comparison_mode"],
         "champion_model_version": champion_eval["champion_model_version"],
         "champion_evaluated_tier": champion_eval["champion_evaluated_tier"],
@@ -1284,7 +1179,7 @@ def run_pipeline(
     all_metrics: dict[str, Any] = {
         "model_version": model_version,
         "feature_set": OPERATIONAL_FEATURE_SET,
-        "gap_days": gap_days,
+        "max_gap_days": max_gap_days,
         "primary_tier": primary_tier,
         "run_date": run_date_str,
         "run_index": train_run_idx,
@@ -1308,11 +1203,9 @@ def run_pipeline(
             profile_encoder=deploy_prof_enc,
             tier0_lgb=deploy_t0_lgb,
             tier0_rf=deploy_t0_rf,
-            tier0_da=deploy_t0_da,
             manifest_payload=manifest_payload,
             tier1b_lgb=deploy_t1_lgb if tier1b_available else None,
             tier1b_rf=deploy_t1_rf if tier1b_available else None,
-            tier1b_da=deploy_t1_da if tier1b_available else None,
         )
         active_pointer_path = write_active_checkpoint_pointer(
             ckpt_dir,
@@ -1342,11 +1235,9 @@ def run_pipeline(
             profile_encoder=deploy_prof_enc,
             tier0_lgb=deploy_t0_lgb,
             tier0_rf=deploy_t0_rf,
-            tier0_da=deploy_t0_da,
             manifest_payload=manifest_payload,
             tier1b_lgb=deploy_t1_lgb if tier1b_available else None,
             tier1b_rf=deploy_t1_rf if tier1b_available else None,
-            tier1b_da=deploy_t1_da if tier1b_available else None,
         )
         staging_manifest_payload: dict[str, Any] = {
             "model_version": model_version,
@@ -1354,7 +1245,7 @@ def run_pipeline(
             "run_date": stg_date_str,
             "run_index": stg_run_idx,
             "primary_tier": primary_tier,
-            "gap_days": gap_days,
+            "max_gap_days": max_gap_days,
             "gate_decision": gate_result["decision"],
             "hard_guardrail_passed": bool(gate_result["hard_guardrail_passed"]),
             "eval_comparison_path": str(eval_comparison_file),
@@ -1418,7 +1309,7 @@ def run_pipeline(
     return {
         "model_version": model_version,
         "feature_set": OPERATIONAL_FEATURE_SET,
-        "gap_days": gap_days,
+        "max_gap_days": max_gap_days,
         "primary_tier": primary_tier,
         "tier1b_available": bool(tier1b_available and tier1b_eval is not None),
         "run_date": run_date_str,
@@ -1446,13 +1337,11 @@ def run_pipeline(
             "tier0": {
                 "lgbm": deploy_t0_lgb,
                 "rf": deploy_t0_rf,
-                "day_ahead": deploy_t0_da,
             },
             "tier1b": (
                 {
                     "lgbm": deploy_t1_lgb,
                     "rf": deploy_t1_rf,
-                    "day_ahead": deploy_t1_da,
                 }
                 if tier1b_available and deploy_t1_lgb is not None
                 else None
@@ -1462,9 +1351,9 @@ def run_pipeline(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """CLI 파서 정의 (2-Tier Gap-Safe 운영 train 및 predict 모드 분리)"""
+    """CLI 파서 정의 (2-Tier 운영 train 및 predict 모드 분리)"""
     parser = argparse.ArgumentParser(
-        description="부산 지하철 혼잡도 예측 2-Tier Gap-Safe 운영 E2E 파이프라인"
+        description="부산 지하철 혼잡도 예측 2-Tier 운영 E2E 파이프라인"
     )
     subparsers = parser.add_subparsers(
         dest="mode",
@@ -1472,7 +1361,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     train_parser = subparsers.add_parser(
-        "train", help="2-Tier Gap-Safe 운영 모델 학습·평가 및 승격 게이트 파이프라인"
+        "train", help="2-Tier 운영 모델 학습·평가 및 승격 게이트 파이프라인"
     )
     train_parser.add_argument(
         "--config",
@@ -1513,25 +1402,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     predict_parser = subparsers.add_parser(
         "predict",
-        help="2-Tier Gap-Safe 운영 배치 추론 및 Parquet 산출물 생성",
+        help="2-Tier 운영 배치 추론 및 Parquet 산출물 생성",
     )
     predict_parser.add_argument("--start-date", type=str, default=None)
     predict_end_group = predict_parser.add_mutually_exclusive_group()
     predict_end_group.add_argument("--end-date", type=str, default=None)
     predict_end_group.add_argument("--days", type=int, default=None)
     predict_parser.add_argument(
-        "--track",
-        type=str,
-        default="accurate",
-        choices=["accurate", "fast"],
-        help="추론 앙상블 트랙 ('accurate': Fast+DayAhead 기본값, 'fast': RF+LGBM)",
-    )
-    predict_parser.add_argument(
         "--tier",
         type=str,
         default="auto",
         choices=["auto", "tier1b", "tier0"],
-        help="추론 티어 선택 ('auto': 행별 자동 라우팅, 'tier1b': 강제 메인, 'tier0': Zero-Lag 단독)",
+        help="추론 티어 선택 ('auto': 행별 자동 라우팅, 'tier1b': 강제 메인, 'tier0': 달력+프로파일 단독)",
     )
     predict_parser.add_argument("--checkpoint-dir", type=str, default=None)
     predict_parser.add_argument("--history-path", type=str, default=None)
@@ -1563,7 +1445,6 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             start_date=args.start_date,
             end_date=args.end_date,
             days=args.days,
-            track=args.track,
             tier=args.tier,
             checkpoint_dir=args.checkpoint_dir,
             history_path=args.history_path,

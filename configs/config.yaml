@@ -11,7 +11,6 @@ promotion_gate:
   max_rmse_degradation_ratio: 1.02
 
 ops:
-  horizon_days: 14
   fallback_ratio_warn: 0.25
   drift_rmse_ratio_warn: 1.20
   zero_ratio_warn: 0.05
@@ -19,36 +18,27 @@ ops:
   escalation_cooldown_days: 7
 
 model:
-  gap_days: 77
+  # 주 모델(Tier 1b)이 같은 요일 1년 전(공백 364일 이하)·2년 전(공백 728일 이하) 실적을 쓰는 최대 실적 공백
+  max_gap_days: 728
   tier1b:
     random_forest:
       n_estimators: 75
-      max_depth: 16
-      min_samples_split: 8
-      min_samples_leaf: 3
+      max_depth: 21
+      min_samples_split: 10
+      min_samples_leaf: 8
       max_samples: 0.3
       n_jobs: 8
     lightgbm:
-      n_estimators: 120
-      learning_rate: 0.09224717157613284
-      num_leaves: 80
-      max_depth: 10
-      min_child_samples: 16
-      subsample: 0.7196425388297226
-      colsample_bytree: 0.7408242887997989
-      reg_alpha: 0.976720358115074
-      reg_lambda: 0.02617647983747478
+      n_estimators: 198
+      learning_rate: 0.04861903307011451
+      num_leaves: 73
+      max_depth: 13
+      min_child_samples: 20
+      subsample: 0.9498496228768718
+      colsample_bytree: 0.9189849262085731
+      reg_alpha: 0.43400148819342155
+      reg_lambda: 0.08539178860027377
       n_jobs: 8
-    day_ahead:
-      hidden_dim: 64
-      embedding_dim: 16
-      num_layers: 2
-      dropout: 0.28184968246925673
-      lr: 0.002354770601447807
-      weight_decay: 0.0002463768595899747
-      epochs: 30
-      batch_size: 512
-      seeds: [42, 43, 44]
   tier0:
     random_forest:
       n_estimators: 60
@@ -68,13 +58,3 @@ model:
       reg_alpha: 2.6585973903449873
       reg_lambda: 3.752667284143072
       n_jobs: 8
-    day_ahead:
-      hidden_dim: 48
-      embedding_dim: 24
-      num_layers: 2
-      dropout: 0.3422320465492188
-      lr: 0.003936056322262534
-      weight_decay: 0.00004325207525386527
-      epochs: 20
-      batch_size: 512
-      seeds: [42, 43, 44]

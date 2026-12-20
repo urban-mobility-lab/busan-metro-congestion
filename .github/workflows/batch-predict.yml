@@ -7,10 +7,10 @@ on:
   workflow_call:
     inputs:
       days:
-        description: "예측 일수"
+        description: "예측 일수 (0 또는 비우면 마지막 실적일 + 728일과 달력 마스터 말일 중 이른 날까지)"
         required: false
         type: number
-        default: 14
+        default: 0
       agent_backend:
         description: "AI Supervisor 백엔드 (ollama | disabled)"
         required: false
@@ -24,10 +24,10 @@ on:
   workflow_dispatch:
     inputs:
       days:
-        description: "예측 일수"
+        description: "예측 일수 (0 또는 비우면 마지막 실적일 + 728일과 달력 마스터 말일 중 이른 날까지)"
         required: false
         type: number
-        default: 14
+        default: 0
       agent_backend:
         description: "AI Supervisor 백엔드 (ollama | disabled)"
         required: false
@@ -73,7 +73,10 @@ jobs:
           OPS_NOTIFY_WEBHOOK_URL: ${{ secrets.OPS_NOTIFY_WEBHOOK_URL }}
           OPS_NOTIFY_WEBHOOK_TOKEN: ${{ secrets.OPS_NOTIFY_WEBHOOK_TOKEN }}
         run: |
-          ARGS="--publish-github --json-summary batch-predict --days ${{ inputs.days || 14 }} --track accurate --tier auto --fail-on-blocked"
+          ARGS="--publish-github --json-summary batch-predict --tier auto --fail-on-blocked"
+          if [ "${{ inputs.days || 0 }}" -gt 0 ]; then
+            ARGS="$ARGS --days ${{ inputs.days }}"
+          fi
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           fi

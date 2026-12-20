@@ -17,7 +17,8 @@ import polars as pl
 
 from busan_metro_congestion.config import REFERENCE_DATA_DIR
 from busan_metro_congestion.modeling.promotion_gate import compute_eval_diagnostics
-from busan_metro_congestion.preprocess.gap_safe import GAP_DAYS, TARGET_COL
+from busan_metro_congestion.preprocess.gap_safe import TARGET_COL
+from busan_metro_congestion.preprocess.same_week import MAX_HISTORY_GAP_DAYS
 
 DEFAULT_ZERO_RATIO_WARN = 0.05
 DEFAULT_MISSING_HOUR_RATIO_WARN = 0.01
@@ -37,14 +38,20 @@ def inspect_operational_data_health(
     station_master_path: Path | str | None = None,
     calendar_master_path: Path | str | None = None,
     reference_date: date | None = None,
-    gap_days_limit: int = GAP_DAYS,
-    horizon_days: int = 14,
+    gap_days_limit: int = MAX_HISTORY_GAP_DAYS,
+    horizon_days: int | None = None,
     recent_window_days: int = DEFAULT_RECENT_WINDOW_DAYS,
     zero_ratio_warn: float = DEFAULT_ZERO_RATIO_WARN,
     missing_hour_ratio_warn: float = DEFAULT_MISSING_HOUR_RATIO_WARN,
     excluded_station_ids: frozenset[int] | set[int] = KNOWN_UNIFIED_TRANSFER_STATIONS,
 ) -> dict[str, Any]:
-    """운영 실적·참조 테이블의 스키마·결측·신선도·0값 이상을 결정론적으로 진단한다."""
+    """
+    운영 실적·참조 테이블의 스키마·결측·신선도·0값 이상을 결정론적으로 진단한다.
+
+    달력 커버리지: `horizon_days`를 지정하면 오늘부터 그 일수를 덮지 못할 때 critical로 본다.
+    지정하지 않으면(운영 기본) 기본 예측 종료일(마지막 실적일 + `gap_days_limit`)을 덮지 못할 때
+    warning, 오늘조차 덮지 못할 때 critical로 본다.
+    """
     today = reference_date or date.today()
     anomalies: list[dict[str, Any]] = []
     status = "ok"
@@ -143,7 +150,7 @@ def inspect_operational_data_health(
                 "severity": "warning",
                 "message": (
                     f"최신 실적일({max_date_raw.isoformat()}) 기준 공백기({gap_days}일)가 "
-                    f"Tier 1b 허용 한도({gap_days_limit}일)를 초과했습니다."
+                    f"주 모델 실적 공백 한도({gap_days_limit}일)를 초과했습니다."
                 ),
                 "gap_days": gap_days,
                 "gap_days_limit": gap_days_limit,
@@ -289,17 +296,25 @@ def inspect_operational_data_health(
         )
         if isinstance(cal_max_raw, date):
             calendar_max_date = cal_max_raw.isoformat()
-            req_end = today + timedelta(days=max(horizon_days - 1, 0))
+            if horizon_days is not None:
+                req_end = today + timedelta(days=max(horizon_days - 1, 0))
+                short_level = "critical"
+                req_label = f"향후 {horizon_days}일 예측 종료일"
+            else:
+                req_end = max_date_raw + timedelta(days=gap_days_limit)
+                short_level = "critical" if cal_max_raw < today else "warning"
+                req_label = f"마지막 실적일 + 실적 공백 한도({gap_days_limit}일)로 정한 기본 예측 종료일"
             if cal_max_raw < req_end:
                 calendar_horizon_ok = False
-                _raise_status("critical")
+                _raise_status(short_level)
                 anomalies.append(
                     {
                         "code": "CALENDAR_COVERAGE_SHORT",
-                        "severity": "critical",
+                        "severity": short_level,
                         "message": (
-                            f"달력 마스터 말일({calendar_max_date})이 향후 {horizon_days}일 "
-                            f"예측 종료일({req_end.isoformat()})을 커버하지 못합니다."
+                            f"달력 마스터 말일({calendar_max_date})이 {req_label}"
+                            f"({req_end.isoformat()})을 커버하지 못합니다. 예측은 달력 말일까지만 "
+                            "생성되므로 다음 해 공휴일을 반영해 달력 마스터를 갱신하세요."
                         ),
                     }
                 )
@@ -557,7 +572,7 @@ def evaluate_inference_health(
                 "code": "INFERENCE_GAP_EXCEEDED",
                 "severity": "warning",
                 "message": (
-                    f"배치 추론 최대 공백일({max_gap}일)이 Tier 1b 허용 한도({gap_limit}일)를 초과했습니다."
+                    f"배치 추론 최대 공백일({max_gap}일)이 주 모델 실적 공백 한도({gap_limit}일)를 초과했습니다."
                 ),
                 "max_gap_days": int(max_gap),
                 "gap_days_limit": int(gap_limit),

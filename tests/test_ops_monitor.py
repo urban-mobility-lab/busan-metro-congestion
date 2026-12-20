@@ -77,9 +77,9 @@ def test_data_health_clean_gap_boundaries_and_isolated_warnings(tmp_path: Path) 
     stn_master = _write_mini_station_master(
         tmp_path / "station_master.parquet", stn_ids
     )
-    # 2027년까지 달력 커버리지를 충분히 확보해 LONG_DATA_GAP 단독 검증이 오염되지 않도록 분리
+    # 마지막 실적일 + 728일(2028-10-07)까지 달력을 확보해 LONG_DATA_GAP 등 단독 검증이 오염되지 않도록 분리
     cal_master = _write_mini_calendar_master(
-        tmp_path / "calendar_master.parquet", date(2026, 1, 1), date(2027, 6, 30)
+        tmp_path / "calendar_master.parquet", date(2026, 1, 1), date(2028, 12, 31)
     )
     df_clean = _build_clean_actuals(date(2026, 10, 1), days=10, station_ids=stn_ids)
     # max_actual_date = 2026-10-10
@@ -205,6 +205,30 @@ def test_data_health_critical_failures_and_calendar_checks(tmp_path: Path) -> No
         "CALENDAR_COVERAGE_SHORT"
     ]
 
+    # 1-b) horizon_days 미지정(운영 기본): 기본 예측 종료일(마지막 실적일 2026-10-10 + 728일 = 2028-10-07) 기준
+    #      말일이 오늘 이후면 warning(예측이 달력 말일까지만 생성), 오늘 이전이면 critical
+    for cal_end, today, expected in (
+        (date(2028, 10, 7), date(2026, 10, 20), "ok"),
+        (date(2028, 10, 6), date(2026, 10, 20), "warning"),
+        (date(2026, 10, 25), date(2026, 10, 20), "warning"),
+        (date(2026, 10, 25), date(2026, 10, 26), "critical"),
+    ):
+        cal_path = _write_mini_calendar_master(
+            tmp_path / f"cal_{cal_end}_{today}.parquet", date(2026, 1, 1), cal_end
+        )
+        res_default = inspect_operational_data_health(
+            actuals_df=df_clean,
+            station_master_path=stn_master,
+            calendar_master_path=cal_path,
+            reference_date=today,
+        )
+        assert res_default["status"] == expected, (cal_end, today)
+        codes = [a["code"] for a in res_default["anomalies"]]
+        assert codes == ([] if expected == "ok" else ["CALENDAR_COVERAGE_SHORT"])
+        if expected != "ok":
+            assert res_default["anomalies"][0]["severity"] == expected
+            assert "2028-10-07" in res_default["anomalies"][0]["message"]
+
     # 2) 달력 마스터 파일 부재 -> critical / 빈 달력 마스터 -> CALENDAR_MASTER_INVALID critical
     res_cal_missing = inspect_operational_data_health(
         actuals_df=df_clean,
@@ -232,7 +256,7 @@ def test_data_health_critical_failures_and_calendar_checks(tmp_path: Path) -> No
     ]
 
     full_cal = _write_mini_calendar_master(
-        tmp_path / "calendar_full.parquet", date(2026, 1, 1), date(2026, 12, 31)
+        tmp_path / "calendar_full.parquet", date(2026, 1, 1), date(2028, 12, 31)
     )
 
     # 3) 타깃 비정상 값: 음수 / null / NaN / inf 각각 critical

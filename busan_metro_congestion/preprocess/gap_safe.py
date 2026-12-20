@@ -1,13 +1,13 @@
 """
-공백기 내성(Gap-Safe) 운영 피처 엔지니어링 및 역별 기저 프로파일 인코더
+역별 기저 프로파일 인코더와 실적 공백(Gap-Safe) 기준 과거 실적 피처
 
-공공데이터 포털의 월별 지연 갱신(최대 60일) + 미래 14일 배치 추론(총 74일)을
-완전히 커버하기 위해 77일(11주) 이전 확정 실적과 전년 동기(52~53주 전) 실적만 사용합니다.
+- StationProfileEncoder: 운영 Tier 0·Tier 1b가 공유하는 학습셋 기준 역×요일×시간대 평균 프로파일
+- add_gap_safe_features: 실적 공백 77일(11주) 이전 확정 실적과 전년 동기(52~53주 전) 실적 피처 14종
+  (공백 길이별 비교 실험과 Day-Ahead LSTM이 사용)
 """
 
 from __future__ import annotations
 
-from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -18,11 +18,10 @@ from busan_metro_congestion.modeling.baseline import OPERATIONAL_FEATURES
 TARGET_COL = "accumulated_passengers"
 KEYS = ["station_id", "date", "hour"]
 
-# 11주(77일) = 최대 60일 공공데이터 지연 + 14일 미래 배치 추론(74일)을 요일 정렬 유지하며 커버
+# 11주(77일): 최대 약 2개월 공개 지연에 요일 정렬을 유지한 실적 공백 기준
 GAP_DAYS = 77
 YOY_LAG_DAYS = 364
 YOY_PREV_LAG_DAYS = 371
-MIN_TIER1B_HISTORY_DAYS = 372
 
 PROFILE_FEATURES = [
     "profile_stn_daytype_hour",
@@ -52,7 +51,6 @@ GAP_SAFE_YOY_FEATURES = [
 ]
 
 GAP_SAFE_HISTORY_FEATURES = GAP_SAFE_RECENT_FEATURES + GAP_SAFE_YOY_FEATURES
-TIER1B_FEATURES = TIER0_FEATURES + GAP_SAFE_HISTORY_FEATURES
 
 
 def _shift_date(days: int, date_col: str = "date") -> pl.Expr:
@@ -515,180 +513,3 @@ def add_gap_safe_features(
     return res.with_columns(pl.col(GAP_SAFE_HISTORY_FEATURES).cast(pl.Float32)).sort(
         KEYS
     )
-
-
-def attach_inference_gap_safe_features(
-    target_grid_df: pl.DataFrame,
-    history_df: pl.DataFrame,
-    trained_station_ids: set[int] | None = None,
-    gap_days: int = GAP_DAYS,
-    date_col: str = "target_date",
-    hour_col: str = "target_hour",
-) -> tuple[pl.DataFrame, date]:
-    """
-    미래 배치 추론 그리드(target_grid_df)에 과거 확정 실적(history_df)으로부터
-    Gap-Safe 77d + YoY 피처 14종과 행별 Tier 1b 적격 마스크('_tier1b_eligible')를 부착합니다.
-
-    반환값:
-        (피처·마스크가 부착된 DataFrame, history_df의 max_actual_date)
-    """
-    if len(history_df) == 0:
-        raise ValueError("과거 실적 테이블(history_df)이 비어 있습니다.")
-
-    max_actual_raw = history_df["date"].max()
-    if not isinstance(max_actual_raw, date):
-        raise ValueError(
-            "과거 실적 테이블의 'date' 컬럼이 유효한 Date 타입이 아닙니다."
-        )
-
-    res = add_day_type(target_grid_df, date_col=date_col).drop(
-        [*GAP_SAFE_HISTORY_FEATURES, "_gap_days", "_tier1b_eligible"], strict=False
-    )
-
-    hist, holidays, same_hour_7d, totals_and_yoy = _compute_history_lookup_tables(
-        history_df, gap_days=gap_days, target_col=TARGET_COL
-    )
-
-    # 추론 그리드의 date_col / hour_col 이름에 맞춰 조인
-    lag_offsets = (
-        (gap_days, "lag_77d"),
-        (gap_days + 7, "lag_84d"),
-        (gap_days + 14, "lag_91d"),
-        (gap_days + 21, "lag_98d"),
-        (YOY_LAG_DAYS, "lag_364d"),
-        (YOY_PREV_LAG_DAYS, "lag_371d"),
-    )
-    for offset, col_name in lag_offsets:
-        lagged = hist.select(
-            pl.col("station_id").cast(res["station_id"].dtype),
-            (pl.col("date") + pl.duration(days=offset)).alias(date_col),
-            pl.col("hour").cast(res[hour_col].dtype).alias(hour_col),
-            pl.col("_val").alias(col_name),
-        )
-        res = res.join(
-            lagged,
-            on=["station_id", date_col, hour_col],
-            how="left",
-            maintain_order="left",
-        )
-
-    for offset, col_name in (
-        (gap_days, "lag_77d_is_holiday"),
-        (YOY_LAG_DAYS, "lag_364d_is_holiday"),
-    ):
-        res = res.join(
-            holidays.select(
-                (pl.col("date") + pl.duration(days=offset)).alias(date_col),
-                pl.col("_is_hol").alias(col_name),
-            ),
-            on=date_col,
-            how="left",
-            maintain_order="left",
-        )
-
-    sh_renamed = same_hour_7d.select(
-        pl.col("station_id").cast(res["station_id"].dtype),
-        pl.col("date").alias(date_col),
-        pl.col("hour").cast(res[hour_col].dtype).alias(hour_col),
-        pl.col("mean_7d_77d"),
-    )
-    tot_renamed = totals_and_yoy.select(
-        pl.col("station_id").cast(res["station_id"].dtype),
-        pl.col("date").alias(date_col),
-        pl.col("total_7d_77d"),
-        pl.col("trend_7d_77d"),
-        pl.col("_recent_28d_gap"),
-        pl.col("_yoy_28d_gap"),
-    )
-
-    res = (
-        res.join(
-            sh_renamed,
-            on=["station_id", date_col, hour_col],
-            how="left",
-            maintain_order="left",
-        )
-        .join(
-            tot_renamed,
-            on=["station_id", date_col],
-            how="left",
-            maintain_order="left",
-        )
-        .with_columns(
-            pl.mean_horizontal("lag_77d", "lag_84d", "lag_91d", "lag_98d").alias(
-                "mean_4w_77d"
-            ),
-            pl.when(pl.col("_yoy_28d_gap") > 0)
-            .then((pl.col("_recent_28d_gap") / pl.col("_yoy_28d_gap")).clip(0.5, 2.0))
-            .otherwise(1.0)
-            .alias("yoy_station_ratio_77d"),
-        )
-        .with_columns(
-            (pl.col("lag_364d") * pl.col("yoy_station_ratio_77d")).alias(
-                "yoy_scaled_lag_364d"
-            )
-        )
-        .drop(["_recent_28d_gap", "_yoy_28d_gap"])
-        .with_columns(pl.col(GAP_SAFE_HISTORY_FEATURES).cast(pl.Float32))
-    )
-
-    # 인코더 7일 창(D-(gap+6)..D-gap, D-370..D-364)의 완전성까지 역×날짜 단위로 검사
-    hist_day_complete = (
-        hist.group_by(["station_id", "date"])
-        .agg(pl.len().alias("_hcnt"))
-        .filter(pl.col("_hcnt") == 24)
-        .select("station_id", "date")
-    )
-    complete_pairs = set(
-        zip(
-            hist_day_complete["station_id"].to_list(),
-            hist_day_complete["date"].to_list(),
-        )
-    )
-
-    unique_pairs = res.select(["station_id", date_col]).unique()
-    enc_offsets = list(range(-(gap_days + 6), -gap_days + 1)) + list(
-        range(-(YOY_LAG_DAYS + 6), -YOY_LAG_DAYS + 1)
-    )
-    eligible_flags: list[bool] = []
-    for stn_id, tgt_d in zip(
-        unique_pairs["station_id"].to_list(), unique_pairs[date_col].to_list()
-    ):
-        if trained_station_ids is not None and int(stn_id) not in trained_station_ids:
-            eligible_flags.append(False)
-            continue
-        if (tgt_d - max_actual_raw).days > gap_days:
-            eligible_flags.append(False)
-            continue
-        ok = all(
-            (int(stn_id), tgt_d + timedelta(days=off)) in complete_pairs
-            for off in enc_offsets
-        )
-        eligible_flags.append(ok)
-
-    pair_flags = unique_pairs.with_columns(
-        pl.Series("_enc_complete", eligible_flags, dtype=pl.Boolean)
-    )
-    no_feature_nulls = pl.all_horizontal(
-        [pl.col(c).is_not_null() for c in GAP_SAFE_HISTORY_FEATURES]
-    )
-
-    res = (
-        res.join(
-            pair_flags,
-            on=["station_id", date_col],
-            how="left",
-            maintain_order="left",
-        )
-        .with_columns(
-            (pl.col(date_col) - pl.lit(max_actual_raw))
-            .dt.total_days()
-            .cast(pl.Int32)
-            .alias("_gap_days"),
-            (pl.col("_enc_complete").fill_null(False) & no_feature_nulls).alias(
-                "_tier1b_eligible"
-            ),
-        )
-        .drop("_enc_complete")
-    )
-    return res, max_actual_raw

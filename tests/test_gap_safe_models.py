@@ -36,7 +36,6 @@ from busan_metro_congestion.preprocess.gap_safe import (
     StationProfileEncoder,
     add_day_type,
     add_gap_safe_features,
-    attach_inference_gap_safe_features,
 )
 
 CPU = torch.device("cpu")
@@ -505,10 +504,33 @@ def test_station_profile_encoder_oof_leakage_fallback_hierarchy_and_errors(
         StationProfileEncoder.load_mapping(corrupt_path)
 
 
+def write_day_ahead_config(path: Path) -> Path:
+    """Day-Ahead LSTM 기본 하이퍼파라미터를 담은 테스트 전용 YAML을 기록합니다."""
+    tier_cfg = {
+        "num_layers": 2,
+        "dropout": 0.1,
+        "lr": 0.003,
+        "weight_decay": 0.0001,
+        "epochs": 2,
+        "batch_size": 64,
+        "seeds": [42],
+    }
+    payload = {
+        "model": {
+            "gap_days": GAP_DAYS,
+            "tier0": {"day_ahead": {**tier_cfg, "hidden_dim": 16, "embedding_dim": 8}},
+            "tier1b": {"day_ahead": {**tier_cfg, "hidden_dim": 16, "embedding_dim": 8}},
+        }
+    }
+    path.write_text(yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8")
+    return path
+
+
 def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors(
     tmp_path: Path,
 ):
     """Tier 0 / Tier 1b Day-Ahead 신경망의 학습·멀티시드·<UNK>·행 정렬·부분일 폴백·누출 차단·실패 경로를 검증합니다."""
+    da_cfg_path = write_day_ahead_config(tmp_path / "day_ahead.yaml")
     df = make_synthetic_operational_df(date(2023, 1, 1), days=480, stations=(101, 102))
     enriched = add_gap_safe_features(add_day_type(df), gap_days=GAP_DAYS)
     split_day = date(2024, 4, 10)
@@ -526,6 +548,7 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
         batch_size=32,
         seeds=(42, 43),
         device=CPU,
+        config_path=da_cfg_path,
     )
     assert len(b0.models) == 2
     for m in b0.models:
@@ -550,7 +573,7 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     b0_same_a = fit_day_ahead_bundle(
         train_df.filter(pl.col("date") <= date(2023, 1, 20)),
         mode="zero_lag",
-        gap_days=GAP_DAYS,
+        config_path=da_cfg_path,
         hidden_dim=12,
         embedding_dim=6,
         num_layers=1,
@@ -565,7 +588,7 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     b0_same_b = fit_day_ahead_bundle(
         train_df.filter(pl.col("date") <= date(2023, 1, 20)),
         mode="zero_lag",
-        gap_days=GAP_DAYS,
+        config_path=da_cfg_path,
         hidden_dim=12,
         embedding_dim=6,
         num_layers=1,
@@ -580,7 +603,7 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     b0_diff = fit_day_ahead_bundle(
         train_df.filter(pl.col("date") <= date(2023, 1, 20)),
         mode="zero_lag",
-        gap_days=GAP_DAYS,
+        config_path=da_cfg_path,
         hidden_dim=12,
         embedding_dim=6,
         num_layers=1,
@@ -666,7 +689,7 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
         t1_train,
         mode="gap77_yoy",
         history_df=enriched,
-        gap_days=GAP_DAYS,
+        config_path=da_cfg_path,
         hidden_dim=16,
         embedding_dim=8,
         epochs=3,
@@ -744,7 +767,7 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
         train_df,
         mode="gap77_yoy",
         history_df=None,
-        gap_days=GAP_DAYS,
+        config_path=da_cfg_path,
         hidden_dim=12,
         embedding_dim=6,
         num_layers=1,
@@ -770,7 +793,7 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
             zero_yoy_train,
             mode="gap77_yoy",
             history_df=enriched,
-            gap_days=GAP_DAYS,
+            config_path=da_cfg_path,
             hidden_dim=12,
             embedding_dim=6,
             num_layers=1,
@@ -791,18 +814,36 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
     np.testing.assert_allclose(p1, p1_loaded, rtol=1e-5, atol=1e-4)
 
     # 3. 실패 경로 검증
+    explicit_hparams = {
+        "gap_days": GAP_DAYS,
+        "hidden_dim": 8,
+        "embedding_dim": 4,
+        "num_layers": 1,
+        "dropout": 0.0,
+        "lr": 0.01,
+        "weight_decay": 0.0,
+        "epochs": 1,
+        "batch_size": 16,
+        "seeds": (42,),
+    }
     with pytest.raises(ValueError, match="지원하지 않는"):
         fit_day_ahead_bundle(train_df, mode="invalid", device=CPU)
 
     with pytest.raises(ValueError, match="완전 격자"):
-        fit_day_ahead_bundle(train_df.filter(pl.col("hour") <= 5), device=CPU)
+        fit_day_ahead_bundle(
+            train_df.filter(pl.col("hour") <= 5), device=CPU, **explicit_hparams
+        )
 
     short_t1 = enriched.filter(pl.col("date") <= date(2023, 2, 10)).with_columns(
         *[pl.lit(100.0, dtype=pl.Float32).alias(c) for c in GAP_SAFE_HISTORY_FEATURES]
     )
     with pytest.raises(ValueError, match="유효 168시간 인코더"):
         fit_day_ahead_bundle(
-            short_t1, mode="gap77_yoy", history_df=short_t1, epochs=1, device=CPU
+            short_t1,
+            mode="gap77_yoy",
+            history_df=short_t1,
+            device=CPU,
+            **explicit_hparams,
         )
 
     with pytest.raises(ValueError, match="history_df"):
@@ -825,26 +866,11 @@ def test_day_ahead_bundle_tier0_and_tier1b_learning_leakage_fallbacks_and_errors
 
 
 def test_day_ahead_config_loading_and_strict_validation(tmp_path: Path):
-    """Day-Ahead 모델이 configs/config.yaml의 티어별 설정을 로드·병합하고 누락 시 실패함을 검증합니다."""
-    # 운영 configs/config.yaml 필수 키·양수 범위 정상 로드 검증 (우연한 티어 간 값 차이에는 비의존)
-    required_keys = {
-        "hidden_dim",
-        "embedding_dim",
-        "num_layers",
-        "dropout",
-        "lr",
-        "weight_decay",
-        "epochs",
-        "batch_size",
-        "seeds",
-    }
+    """Day-Ahead 모델이 YAML의 티어별 설정을 로드·병합하고 누락 시 실패함을 검증합니다."""
+    # 운영 configs/config.yaml은 Random Forest·LightGBM만 설정하므로 LSTM 설정을 암묵적으로 공급하지 않는다
     for mode in ("zero_lag", "gap77_yoy"):
-        cfg_da, gap = load_day_ahead_config(mode)
-        assert gap > 0
-        assert required_keys.issubset(cfg_da.keys())
-        assert int(cfg_da["hidden_dim"]) > 0
-        assert int(cfg_da["epochs"]) > 0
-        assert len(cfg_da["seeds"]) >= 1
+        with pytest.raises(ValueError, match="설정 파일"):
+            load_day_ahead_config(mode)
 
     # 사용자 지정 YAML에서 Tier 0 / Tier 1b 하이퍼파라미터를 격리 로드해 번들 학습에 반영하는지 검증
     custom_cfg = {
@@ -993,167 +1019,6 @@ def test_day_ahead_config_loading_and_strict_validation(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="필수 키가 누락"):
         load_day_ahead_config("zero_lag", config_path=missing_key_cfg)
-
-
-def test_attach_inference_gap_safe_features_parity_completeness_and_errors():
-    """추론용 Gap-Safe 피처와 학습용 피처의 수치 정합성, 77일 경계·인코더 창 완전성·실패 경로를 검증합니다."""
-    full = make_synthetic_operational_df(
-        date(2023, 1, 1), days=500, stations=(101, 102)
-    )
-    target_day = date(2024, 5, 1)  # 시작일 + 486일
-    history = full.filter(pl.col("date") <= target_day - timedelta(days=10))
-    max_actual = history["date"].max()
-    assert isinstance(max_actual, date)
-
-    # 1) 학습(add_gap_safe_features) vs 추론(attach_inference_gap_safe_features) 수치 완전 일치
-    train_feats = (
-        add_gap_safe_features(full, gap_days=GAP_DAYS)
-        .filter(pl.col("date") == target_day)
-        .sort(["station_id", "date", "hour"])
-    )
-    inf_grid = (
-        full.filter(pl.col("date") == target_day)
-        .rename({"date": "target_date", "hour": "target_hour"})
-        .drop(TARGET_COL)
-    )
-    inf_feats, reported_max = attach_inference_gap_safe_features(
-        inf_grid, history, trained_station_ids={101, 102}, gap_days=GAP_DAYS
-    )
-    assert reported_max == max_actual
-    inf_sorted = inf_feats.sort(["station_id", "target_date", "target_hour"])
-    assert inf_sorted["_tier1b_eligible"].all()
-    for col in GAP_SAFE_HISTORY_FEATURES:
-        np.testing.assert_allclose(
-            inf_sorted[col].to_numpy(),
-            train_feats[col].to_numpy(),
-            rtol=1e-5,
-            atol=1e-4,
-        )
-
-    # 1-b) 비정렬(shuffled) target_grid_df 입력 시 행 순서가 정확히 보존됨을 검증
-    perm = np.random.default_rng(99).permutation(len(inf_grid)).tolist()
-    shuffled_grid = inf_grid[perm]
-    shuffled_out, _ = attach_inference_gap_safe_features(
-        shuffled_grid, history, trained_station_ids={101, 102}, gap_days=GAP_DAYS
-    )
-    assert shuffled_out.select(["station_id", "target_date", "target_hour"]).equals(
-        shuffled_grid.select(["station_id", "target_date", "target_hour"])
-    )
-
-    # 2) 정확히 77일(적격) vs 78일(비적격), 미관측 역(999), trained_station_ids=None 검증
-    exact_gap_day = max_actual + timedelta(days=GAP_DAYS)
-    over_gap_day = max_actual + timedelta(days=GAP_DAYS + 1)
-    g1 = make_synthetic_operational_df(exact_gap_day, days=1, stations=(101, 999))
-    g2 = make_synthetic_operational_df(over_gap_day, days=1, stations=(101,))
-    grid = (
-        pl.concat([g1, g2])
-        .rename({"date": "target_date", "hour": "target_hour"})
-        .drop(TARGET_COL)
-    )
-    enriched, _ = attach_inference_gap_safe_features(
-        grid, history, trained_station_ids={101}, gap_days=GAP_DAYS
-    )
-    assert all(
-        enriched.filter(
-            (pl.col("station_id") == 101) & (pl.col("target_date") == exact_gap_day)
-        )["_tier1b_eligible"].to_list()
-    )
-    assert not any(
-        enriched.filter(
-            (pl.col("station_id") == 101) & (pl.col("target_date") == over_gap_day)
-        )["_tier1b_eligible"].to_list()
-    )
-    assert not any(
-        enriched.filter(pl.col("station_id") == 999)["_tier1b_eligible"].to_list()
-    )
-
-    # trained_station_ids=None이면 이력이 완전한 역은 적격
-    enriched_no_filter, _ = attach_inference_gap_safe_features(
-        inf_grid.filter(pl.col("station_id") == 102),
-        history,
-        trained_station_ids=None,
-        gap_days=GAP_DAYS,
-    )
-    assert enriched_no_filter["_tier1b_eligible"].all()
-
-    # 3) 최근 7일 인코더 창 또는 전년 동기(YoY) 7일 인코더 창 중 하루가 23시간(1시간 누락)이면 해당 역만 비적격
-    broken_day = target_day - timedelta(days=GAP_DAYS + 3)
-    broken_history = history.filter(
-        ~(
-            (pl.col("station_id") == 101)
-            & (pl.col("date") == broken_day)
-            & (pl.col("hour") == 12)
-        )
-    )
-    broken_out, _ = attach_inference_gap_safe_features(
-        inf_grid, broken_history, trained_station_ids={101, 102}, gap_days=GAP_DAYS
-    )
-    assert not any(
-        broken_out.filter(pl.col("station_id") == 101)["_tier1b_eligible"].to_list()
-    )
-    assert all(
-        broken_out.filter(pl.col("station_id") == 102)["_tier1b_eligible"].to_list()
-    )
-
-    broken_yoy_day = target_day - timedelta(days=YOY_LAG_DAYS + 3)
-    broken_yoy_history = history.filter(
-        ~(
-            (pl.col("station_id") == 101)
-            & (pl.col("date") == broken_yoy_day)
-            & (pl.col("hour") == 12)
-        )
-    )
-    broken_yoy_out, _ = attach_inference_gap_safe_features(
-        inf_grid, broken_yoy_history, trained_station_ids={101, 102}, gap_days=GAP_DAYS
-    )
-    assert not any(
-        broken_yoy_out.filter(pl.col("station_id") == 101)["_tier1b_eligible"].to_list()
-    )
-    assert all(
-        broken_yoy_out.filter(pl.col("station_id") == 102)["_tier1b_eligible"].to_list()
-    )
-
-    # 3-b) 비표준 gap_days=84 경계 검증 (max_actual + 84d 적격, +85d 비적격)
-    custom_gap = 84
-    g84_ok = make_synthetic_operational_df(
-        max_actual + timedelta(days=custom_gap), days=1, stations=(101,)
-    )
-    g84_over = make_synthetic_operational_df(
-        max_actual + timedelta(days=custom_gap + 1), days=1, stations=(101,)
-    )
-    grid_84 = (
-        pl.concat([g84_ok, g84_over])
-        .rename({"date": "target_date", "hour": "target_hour"})
-        .drop(TARGET_COL)
-    )
-    out_84, _ = attach_inference_gap_safe_features(
-        grid_84, history, trained_station_ids={101}, gap_days=custom_gap
-    )
-    assert all(
-        out_84.filter(pl.col("target_date") == max_actual + timedelta(days=custom_gap))[
-            "_tier1b_eligible"
-        ].to_list()
-    )
-    assert not any(
-        out_84.filter(
-            pl.col("target_date") == max_actual + timedelta(days=custom_gap + 1)
-        )["_tier1b_eligible"].to_list()
-    )
-
-    # 4) gap <= 77일이어도 전년 동기(lag_364d/371d)가 부족하면 _tier1b_eligible=False
-    short_history = history.filter(pl.col("date") >= date(2024, 1, 1))
-    short_out, _ = attach_inference_gap_safe_features(
-        inf_grid, short_history, trained_station_ids={101, 102}, gap_days=GAP_DAYS
-    )
-    assert not any(short_out["_tier1b_eligible"].to_list())
-
-    # 5) 빈 history_df 및 잘못된 date 컬럼 타입 실패 경로
-    with pytest.raises(ValueError, match="비어 있습니다"):
-        attach_inference_gap_safe_features(inf_grid, history.head(0))
-
-    bad_date_hist = history.with_columns(pl.col("date").cast(pl.String))
-    with pytest.raises(ValueError, match="Date 타입"):
-        attach_inference_gap_safe_features(inf_grid, bad_date_hist)
 
 
 def test_promotion_gate_diagnostics_ranking_and_all_gate_branches():

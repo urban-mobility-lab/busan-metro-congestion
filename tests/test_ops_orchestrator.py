@@ -125,7 +125,6 @@ def _create_fake_staging(
         "profile_encoder",
         "tier0_lgbm",
         "tier0_rf",
-        "tier0_day_ahead",
         "manifest",
     ):
         p = paths[key]
@@ -147,7 +146,7 @@ def _create_fake_staging(
             "files": files_meta,
             "metrics": {
                 "model_version": model_version,
-                "models": {"accurate_track_ensemble": {"rmse": 95.0}},
+                "models": {"ensemble": {"rmse": 95.0}},
             },
         },
         staging_dir / "staging_manifest.json",
@@ -332,20 +331,7 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
     """실제 run_pipeline 연속 실행으로 미관측 1:1 재평가, 인샘플 누출 방지 폴백,
     gray_zone 스테이징, hard_reject 보존, 그리고 배치 추론 archive_dir 스냅샷 저장을 검증한다.
     """
-    fast_cfg = {
-        **FAST_TEST_CONFIG,
-        "model": {
-            **FAST_TEST_CONFIG["model"],
-            "tier0": {
-                **FAST_TEST_CONFIG["model"]["tier0"],
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
-                    "tune_epochs": 1,
-                    "final_epochs": 1,
-                },
-            },
-        },
-    }
+    fast_cfg = FAST_TEST_CONFIG
     out_dir = tmp_path / "baseline"
     stg_dir = tmp_path / "baseline" / "checkpoints_staging"
 
@@ -493,7 +479,6 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
     pred_with_archive = run_batch_inference(
         start_date=date(2025, 3, 2),
         days=2,
-        track="accurate",
         tier="tier0",
         checkpoint_dir=out_dir / "checkpoints",
         output_path=pred_out,
@@ -512,7 +497,6 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
     pred_with_archive_2 = run_batch_inference(
         start_date=date(2025, 3, 2),
         days=2,
-        track="fast",
         tier="tier0",
         checkpoint_dir=out_dir / "checkpoints",
         output_path=pred_out,
@@ -530,7 +514,6 @@ def test_champion_same_window_reval_in_sample_guard_hard_reject_and_archive(
     pred_no_archive = run_batch_inference(
         start_date=date(2025, 3, 2),
         days=2,
-        track="fast",
         tier="tier0",
         checkpoint_dir=out_dir / "checkpoints",
         output_path=pred_out,
@@ -948,7 +931,7 @@ def test_orchestrator_degraded_long_gap_cooldown_recovery_and_state_store(
                     "escalate_human_issue",
                     {
                         "severity": "warning",
-                        "diagnosis": "공백 92일",
+                        "diagnosis": "공백 760일",
                         "suggested_actions": ["포털 점검"],
                     },
                 ),
@@ -960,7 +943,7 @@ def test_orchestrator_degraded_long_gap_cooldown_recovery_and_state_store(
             sync_fn=lambda **kw: {
                 "status": "ok",
                 "subway_changed": False,
-                "gap_days": 92,
+                "gap_days": 760,
             },
             train_fn=lambda **kw: (_ for _ in ()).throw(
                 AssertionError("장기 공백 시 학습 금지")
@@ -997,7 +980,7 @@ def test_orchestrator_degraded_long_gap_cooldown_recovery_and_state_store(
         sync_fn=lambda **kw: {
             "status": "ok",
             "subway_changed": True,
-            "gap_days": 92,
+            "gap_days": 760,
         },
         train_fn=lambda **kw: (
             trained.__setitem__("flag", True)
@@ -1117,7 +1100,7 @@ def test_orchestrator_drift_triggers_retrain_without_new_subway(tmp_path: Path) 
     atomic_write_json(
         {
             "primary_tier": "tier0",
-            "tiers": {"tier0": {"accurate_track_ensemble": {"rmse": 10.0}}},
+            "tiers": {"tier0": {"ensemble": {"rmse": 10.0}}},
         },
         cfg.metrics_path,
     )
@@ -1294,8 +1277,11 @@ def test_ops_cli_contracts_fail_on_blocked_and_workflow_parser_compatibility(
         (PROJECT_ROOT / "configs" / "config.yaml").read_text(encoding="utf-8")
     )
     mapped = ops_cli._build_ops_config(real_cfg, ops_dir=tmp_path / "ops")
-    assert mapped.gap_days_limit == int(real_cfg["model"]["gap_days"])
-    assert mapped.horizon_days == int(real_cfg["ops"]["horizon_days"])
+    assert mapped.gap_days_limit == int(real_cfg["model"]["max_gap_days"])
+    # 운영 기본: 예측 일수를 고정하지 않고 마지막 실적일 + 실적 공백 한도까지 예측
+    assert "horizon_days" not in real_cfg["ops"]
+    assert mapped.horizon_days is None
+    assert ops_cli._build_ops_config({"ops": {"horizon_days": 30}}).horizon_days == 30
     assert mapped.fallback_ratio_warn == float(real_cfg["ops"]["fallback_ratio_warn"])
     assert mapped.drift_rmse_ratio_warn == float(
         real_cfg["ops"]["drift_rmse_ratio_warn"]
@@ -1408,7 +1394,15 @@ def test_ops_cli_contracts_fail_on_blocked_and_workflow_parser_compatibility(
     assert set(parsed_by_command) == {"sync-and-train", "batch-predict", "unlock-gpu"}
     assert parsed_by_command["sync-and-train"].fail_on_blocked is True
     assert parsed_by_command["batch-predict"].fail_on_blocked is True
-    assert parsed_by_command["batch-predict"].days == 14
+    # --days는 입력값이 0보다 클 때만 붙는 조건부 플래그(최대 조합에서 표현식 자리 "0"으로 파싱)
+    assert parsed_by_command["batch-predict"].days == 0
+    assert all("--track" not in argv for argv in pred_invocations)
+    for on_key in ("workflow_call", "workflow_dispatch"):
+        assert (
+            pred_wf.get("on", pred_wf.get(True))[on_key]["inputs"]["days"]["default"]
+            == 0
+        )
+    assert "days" not in sync_wf["jobs"]["refresh-predictions"].get("with", {})
     assert parsed_by_command["unlock-gpu"].unload_ollama is True
     assert parsed_by_command["unlock-gpu"].expected_owner == "gha-run-0"
 
@@ -1710,28 +1704,7 @@ def test_tier1b_champion_same_window_reval_and_run_pipeline_cli_flags(
     )
     assert parsed_pred.archive_dir == arch_arg
 
-    fast_cfg = {
-        **FAST_TEST_CONFIG,
-        "model": {
-            **FAST_TEST_CONFIG["model"],
-            "tier0": {
-                **FAST_TEST_CONFIG["model"]["tier0"],
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
-                    "tune_epochs": 1,
-                    "final_epochs": 1,
-                },
-            },
-            "tier1b": {
-                **FAST_TEST_CONFIG["model"]["tier1b"],
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier1b"]["day_ahead"],
-                    "tune_epochs": 1,
-                    "final_epochs": 1,
-                },
-            },
-        },
-    }
+    fast_cfg = FAST_TEST_CONFIG
     out_dir = tmp_path / "t1b_baseline"
 
     # 1차 학습: 620일 (64% train 구간에도 YoY 364d 이후 유효 행 확보) -> Tier 1b Champion 생성
@@ -1856,7 +1829,7 @@ def test_date_run_dir_structure_preprocess_ordering_dry_run_and_cross_workflow_c
             sync_fn=lambda **kw: {
                 "status": "ok",
                 "subway_changed": False,
-                "gap_days": 95,
+                "gap_days": 760,
             },
             supervisor=OpsAgentSupervisor(backend=None, reporter=reporter_iso),
             now_provider=lambda: ts,
@@ -1946,20 +1919,7 @@ def test_date_run_dir_structure_preprocess_ordering_dry_run_and_cross_workflow_c
     assert not rep_det.incident_log_path.exists()
 
     # 6) 직접 시행 폴더 경로와 체크포인트 루트 경로 모두 load_inference_artifacts가 정상 동작하는지 검증
-    fast_cfg = {
-        **FAST_TEST_CONFIG,
-        "model": {
-            **FAST_TEST_CONFIG["model"],
-            "tier0": {
-                **FAST_TEST_CONFIG["model"]["tier0"],
-                "day_ahead": {
-                    **FAST_TEST_CONFIG["model"]["tier0"]["day_ahead"],
-                    "tune_epochs": 1,
-                    "final_epochs": 1,
-                },
-            },
-        },
-    }
+    fast_cfg = FAST_TEST_CONFIG
     f_mini = tmp_path / "mini.parquet"
     make_synthetic_operational_df(
         date(2025, 1, 1), days=30, stations=(101,)
@@ -1981,7 +1941,7 @@ def test_date_run_dir_structure_preprocess_ordering_dry_run_and_cross_workflow_c
     assert Path(r_v2["checkpoint_dir"]).name == "run_002"
     assert Path(r_v1["run_dir"]).name == "run_001"
     assert Path(r_v2["run_dir"]).name == "run_002"
-    loaded_active = load_inference_artifacts(out_v / "checkpoints", track="fast")
-    loaded_v1 = load_inference_artifacts(r_v1["checkpoint_dir"], track="fast")
+    loaded_active = load_inference_artifacts(out_v / "checkpoints")
+    loaded_v1 = load_inference_artifacts(r_v1["checkpoint_dir"])
     assert loaded_active.model_version == r_v2["model_version"]
     assert loaded_v1.model_version == r_v1["model_version"]

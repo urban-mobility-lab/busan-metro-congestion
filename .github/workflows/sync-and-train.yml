@@ -97,7 +97,6 @@ jobs:
     if: needs.sync-and-train.outputs.promoted == 'true'
     uses: ./.github/workflows/batch-predict.yml
     with:
-      days: 14
       agent_backend: ${{ inputs.agent_backend || 'ollama' }}
       dry_run: ${{ inputs.dry_run || false }}
     secrets: inherit

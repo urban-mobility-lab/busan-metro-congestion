@@ -68,8 +68,12 @@ def _build_ops_config(
     ops_yaml = cfg.get("ops") if isinstance(cfg.get("ops"), dict) else {}
     model_yaml = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
     kwargs: dict[str, Any] = {
-        "gap_days_limit": int(model_yaml.get("gap_days", OpsConfig.gap_days_limit)),
-        "horizon_days": int(ops_yaml.get("horizon_days", OpsConfig.horizon_days)),
+        "gap_days_limit": int(model_yaml.get("max_gap_days", OpsConfig.gap_days_limit)),
+        "horizon_days": (
+            int(ops_yaml["horizon_days"])
+            if ops_yaml.get("horizon_days") is not None
+            else OpsConfig.horizon_days
+        ),
         "fallback_ratio_warn": float(
             ops_yaml.get("fallback_ratio_warn", OpsConfig.fallback_ratio_warn)
         ),
@@ -190,13 +194,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Workflow 2: 2-Tier 배치 추론 → 예측 아카이브 저장 → 폴백·장애 진단",
     )
     pred_cmd.add_argument(
-        "--days", type=int, default=None, help="예측 일수 (기본값: 14)"
-    )
-    pred_cmd.add_argument(
-        "--track",
-        type=str,
-        default="accurate",
-        choices=["accurate", "fast"],
+        "--days",
+        type=int,
+        default=None,
+        help="예측 일수 (기본값: 마지막 실적일 + 실적 공백 한도와 달력 마스터 말일 중 이른 날까지)",
     )
     pred_cmd.add_argument(
         "--tier",
@@ -398,7 +399,6 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         else:
             result = orchestrator.run_batch_predict(
                 days=args.days,
-                track=args.track,
                 tier=args.tier,
                 dry_run=args.dry_run,
             )

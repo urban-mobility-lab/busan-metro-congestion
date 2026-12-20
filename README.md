@@ -50,7 +50,7 @@ E2E 파이프라인은 모델 학습 및 평가를 수행하는 `train` 서브�
 
 #### 모델 학습 및 평가 (`train`)
 ```bash
-# 1. 전체 데이터 대상 배치 학습 및 2-Track 앙상블 평가
+# 1. 전체 데이터 대상 2-Tier(Random Forest + LightGBM) 학습·평가 및 승격 게이트
 uv run busan-metro train
 
 # 2. 사용자 지정 1년 단위 시계열 구간 분할 실행 (종료일 생략 시 시작일 + 1년 자동 계산)
@@ -60,10 +60,15 @@ uv run busan-metro train --train-start 2023-06-01 --val-start 2024-06-01 --test-
 uv run busan-metro train --step preprocess
 ```
 
-#### 추론 서빙 인터페이스 (`predict`)
+#### 배치 추론 (`predict`)
+운영 모델은 날짜 정보와 지하철 승하차 실적만 사용합니다. 주 모델(Tier 1b)은 달력·역별 평균 프로파일과 예측일의 같은 요일 1년 전 실적을 입력으로 쓰고, 1년 전 실적이 아직 공개되지 않은 날은 같은 자리에 2년 전 실적을 넣습니다. 실적이 없는 역은 달력·평균 프로파일만 쓰는 Tier 0으로 예측합니다.
+
 ```bash
-# 기학습 모델 기반 실시간 추론 실행
-uv run busan-metro predict --horizon short
+# 오늘부터 '마지막 실적일 + 728일'과 달력 마스터 말일 중 이른 날까지 예측 (기본값)
+uv run busan-metro predict
+
+# 기간 지정 (마지막 실적일 + 728일을 넘는 종료일은 거부)
+uv run busan-metro predict --start-date 2027-01-01 --days 30
 ```
 
 ### 2.4 연구 파이프라인 실행 (모델 구조 개선 비교 평가)

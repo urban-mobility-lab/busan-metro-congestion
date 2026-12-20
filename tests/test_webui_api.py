@@ -349,9 +349,9 @@ def test_ops_status_reads_metrics_manifest_and_runs(tmp_path: Path) -> None:
                 "primary_tier": "tier1b",
                 "promotion_gate": {"decision": "auto_promote"},
                 "tiers": {
-                    "tier0": {"accurate_track_ensemble": {"rmse": 999.0}},
+                    "tier0": {"ensemble": {"rmse": 999.0}},
                     "tier1b": {
-                        "accurate_track_ensemble": {
+                        "ensemble": {
                             "rmse": 122.5,
                             "mae": 51.1,
                             "r2": 0.98,
@@ -369,7 +369,7 @@ def test_ops_status_reads_metrics_manifest_and_runs(tmp_path: Path) -> None:
         json.dumps(
             {
                 "model_version": "v-manifest",
-                "feature_set": "operational_gap_safe_2tier",
+                "feature_set": "operational_same_week_2tier",
                 "trained_at": "2026-12-01T07:51:43+00:00",
                 "train_date_range": {
                     "min_date": "2023-01-01",
@@ -426,7 +426,7 @@ def test_ops_status_metrics_only_falls_back_to_metrics_fields(tmp_path: Path) ->
         json.dumps(
             {
                 "model_version": "v-metrics",
-                "models": {"accurate_track_ensemble": {"rmse": 130.0}},
+                "models": {"ensemble": {"rmse": 130.0}},
             }
         ),
         encoding="utf-8",
