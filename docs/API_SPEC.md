@@ -15,7 +15,7 @@
 | Base Path | `/api/v1` |
 | 실행 | `uv run uvicorn busan_metro_congestion.api.app:app` |
 | 대화형 문서 | `GET /docs` (Swagger UI), `GET /openapi.json` |
-| 인증 | 없음 (조회 전용 공개 API) |
+| 인증 | `/api/v1`은 없음 (조회 전용 공개 API). 원격 MCP `/mcp`만 Bearer 토큰 필수 (6장) |
 | 지원 메서드 | 조회 엔드포인트 `GET` 전용, 자연어 질의응답 `POST /api/v1/chat`, 세션 초기화 `DELETE /api/v1/chat/{session_id}` |
 | WebUI | `GET /`는 `/ui/`로 이동, `/ui/`에서 `web/` 정적 파일 제공 (`web/README.md`) |
 | CORS | `BUSAN_METRO_CORS_ORIGINS`(기본 `https://urban-mobility-lab.github.io`) 출처의 `GET`·`POST`·`DELETE` 허용 (GitHub Pages 배포 화면용) |
@@ -30,6 +30,7 @@
 | `api/aui.py` | `skills/busan-metro/SKILL.md` 기반 자연어 AUI 서비스 (Ollama Stateless `/api/chat`, 세션 격리, 도구 실행부 `ToolExecutor` 주입) |
 | `api/tools.py` | AUI·MCP 공용 읽기 전용 조회 도구 레지스트리 (도구 이름·JSON Schema·실행 함수, 허용 목록) |
 | `api/prompting.py` | AUI·MCP 공용 런타임 프롬프트 (현재 KST 시각, 가까운 날짜 달력표, `model-info`, 도구 규칙) |
+| `api/mcp_server.py` | 같은 도구 레지스트리를 MCP로 노출하는 서버 (stdio `busan-metro-mcp`, `/mcp` Streamable HTTP, 6장) |
 | `api/interpolation.py` | 시간대 예측값의 분 단위 보간 (구간 중앙 기준 PCHIP, WebUI `evalPchipAtMins`와 같은 규칙) |
 | `api/predictions.py` | 예측 결과 저장소(Parquet) 로드·스키마 검증·조회, 혼잡 등급 경계 산출 |
 | `api/network.py` | 운행일 하루 전 역 시간대 예측 일괄 조회 |
@@ -148,6 +149,7 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | GET | `/api/v1/ops/status` | 활성 모델 지표·최근 운영 실행 요약 (WebUI 운영 콘솔) |
 | POST | `/api/v1/chat` | 자연어 질의응답 (로컬 LLM + 읽기 전용 예측 도구) |
 | DELETE | `/api/v1/chat/{session_id}` | 자연어 대화 세션 이력 초기화 |
+| POST·GET·DELETE | `/mcp` | MCP Streamable HTTP (`BUSAN_METRO_MCP_TOKEN` 설정 시에만 열림, 6장) |
 
 ### 4.1 `GET /api/v1/health`
 
@@ -492,7 +494,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 
 ---
 
-## 5. 테스트 범위 (`tests/test_api.py`, `tests/test_aui_chat.py`, `tests/test_webui_api.py`)
+## 5. 테스트 범위 (`tests/test_api.py`, `tests/test_aui_chat.py`, `tests/test_webui_api.py`, `tests/test_mcp_server.py`)
 
 모든 테스트는 `data/samples/predictions/predictions_sample.parquet`와 `data/reference/station_master.parquet`만 사용하며 FastAPI `TestClient`로 오프라인 실행합니다.
 
@@ -505,5 +507,105 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | 공통 | 미정의 경로 `404`, `POST` `405`, 모든 오류 본문이 `{"code", "message"}` |
 | 장기 예측 대응 (`tests/test_aui_long_horizon.py`) | `get_calendar`와 `/calendar` 일치, 달력 마스터 밖 날짜, 92일·역순 범위 거부, 저장소 미준비 시 기간 정보 `null`, `lead_days`·`far_date_notice` 경계(세 엔드포인트 공통), 기준 일수 환경 변수 검증 |
 | 분 단위 보간 (`tests/test_minute_predictions.py`) | WebUI `evalPchipAtMins` 실행값과 일치(자정 넘김 포함), 매시 30분 = 시간대 예측값, 단조 범위, 24:00 익일 처리, `peak_slot`·한산 3개, 시각·간격 오류(`INVALID_TIME`), 도구 응답 = REST 응답, 채팅 경유 호출과 시간당 환산 규칙 |
+| MCP 서버 (`tests/test_mcp_server.py`) | SDK in-memory 세션: `tools/list` 이름·설명·스키마 = 레지스트리, 도구 6종 `tools/call` 결과 = `ToolRegistry.execute` 본문, `DATE_OUT_OF_RANGE`·`STATION_NOT_FOUND`·`INVALID_TIME`·`INVALID_REQUEST`·`TOOL_NOT_ALLOWED`·`PREDICTION_NOT_READY`가 `isError` 결과, 프롬프트에 SKILL 본문·주입 시각·예측 가능 기간, 리소스 = 도구 본문. HTTP: 토큰 없음·틀림·형식 오류 `401`, 요청 제한 `429`, 토큰 미설정 시 `/mcp` 없음, `.gpu.lock` 중에도 응답(채팅은 `503`). stdio 콘솔 진입점 실행 |
 | 도구 레지스트리 (`tests/test_aui_tools.py`) | 중복 이름 거부, 미허용 도구 `403 TOOL_NOT_ALLOWED`, 핸들러 오류의 구조화, 스키마 정합성, 주입한 `ToolExecutor` 경유 실행 |
 | WebUI 연동 | 노선망 예측 24시간 정합성, 운행 외 시간대가 등급 경계에 무영향, 요일 유형별 기준값·활성 포인터·손상 프로파일 `null`, 공휴일 판정, 달력 기간 검증, 운영 산출물 유무·손상, `/ui` 정적 제공과 `app.js` 호출 경로-라우트 일치 |
+
+---
+
+## 6. MCP 서버 (`api/mcp_server.py`)
+
+개인 AI 비서가 4.8절과 같은 읽기 전용 조회 도구를 [Model Context Protocol](https://modelcontextprotocol.io)로 쓸 수 있게 합니다. 도구 이름·설명·입력 스키마는 `api/tools.py` 레지스트리를 그대로 쓰므로 AUI와 MCP의 도구 정의는 한 벌입니다. MCP 서버에는 LLM이 없고 조회는 GPU를 쓰지 않으므로, 모델 갱신 중(`.gpu.lock`)에도 응답합니다.
+
+### 6.1 전송 방식
+
+| 방식 | 실행 | 용도 |
+| --- | --- | --- |
+| stdio | `uv run busan-metro-mcp` (`--predictions <경로>`로 저장소 지정, 기본은 운영 예측 파일) | 같은 PC의 비서가 하위 프로세스로 실행 |
+| Streamable HTTP | API 서버(`uvicorn ... api.app:app`)의 `/mcp`. JSON 응답 모드 | 원격 비서. 기존 API 포트와 Tailscale Funnel을 그대로 사용 |
+
+`/mcp`는 `BUSAN_METRO_MCP_TOKEN`이 설정된 경우에만 열립니다. 설정하지 않으면 경로가 없고(`404`), REST API와 WebUI는 그대로 동작합니다.
+
+| 환경 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `BUSAN_METRO_MCP_TOKEN` | (없음) | 원격 MCP Bearer 토큰. 비어 있으면 `/mcp`를 열지 않음. 커밋·로그 출력 금지 |
+| `BUSAN_METRO_MCP_RATE_LIMIT_PER_MINUTE` | `60` | `/mcp` 클라이언트 IP별 분당 HTTP 요청 수. `0`이면 제한 없음. `AUI_RATE_LIMIT_EXEMPT` IP/CIDR은 제외 |
+
+### 6.2 인증과 요청 제한
+
+- 모든 `/mcp` 요청에 `Authorization: Bearer <BUSAN_METRO_MCP_TOKEN>` 헤더가 필요합니다. 토큰은 상수 시간 비교로 검사하고 응답·로그에 남기지 않습니다.
+- 요청 제한을 인증보다 먼저 검사해 토큰 대입 시도도 제한합니다.
+
+| HTTP | `code` | 발생 조건 |
+| --- | --- | --- |
+| 401 | `UNAUTHORIZED` | 토큰 없음, `Bearer`가 아닌 형식, 틀린 토큰. `WWW-Authenticate: Bearer` 헤더 포함 |
+| 429 | `RATE_LIMITED` | IP별 분당 요청 수 초과. `Retry-After` 헤더 포함 |
+
+### 6.3 제공 기능
+
+| 종류 | 이름 | 내용 |
+| --- | --- | --- |
+| Tool | `get_model_info`, `search_stations`, `list_stations`, `get_predictions`, `get_predictions_by_minute`, `get_calendar` | 4.8절 도구와 같음. 모두 읽기 전용 표시(`readOnlyHint`) |
+| Prompt | `busan-metro-guide` | `SKILL.md` + 현재 KST 시각, 가까운 날짜 달력표, `model-info`(예측 가능 기간), 도구 사용 규칙. AUI 시스템 프롬프트와 같은 문구 |
+| Resource | `busan-metro://stations` | 역 목록 JSON (`list_stations` 결과) |
+| Resource | `busan-metro://model-info` | 저장소 메타데이터 JSON (`get_model_info` 결과) |
+
+예측 가능 기간은 고정값이 아니라 저장소의 `available_from`~`available_to`입니다. 비서는 `busan-metro-guide` 프롬프트나 `get_model_info`로 확인합니다.
+
+### 6.4 도구 결과 형식
+
+- 성공: `isError: false`. `structuredContent`는 REST·AUI 도구와 같은 본문입니다(본문이 배열이면 `{"result": [...]}`). `content[0].text`는 같은 본문의 JSON 문자열입니다.
+- 실패: `isError: true`. `structuredContent`와 `content[0].text`는 `{"code", "message", "status_code"}`입니다. `code`는 3.2절과 `TOOL_NOT_ALLOWED`(`403`, 없는 도구)를 씁니다.
+- 리소스 읽기가 저장소 미준비 등으로 실패하면 MCP 오류(`-32603`)를 돌려주며 `data`에 같은 `{"code", "message", "status_code"}`를 담습니다.
+
+### 6.5 Gemini API 비서 연결
+
+두 방식 모두 질문과 도구 결과가 Google로 전송됩니다.
+
+**(a) 비서 프로그램이 MCP 클라이언트를 직접 여는 방식** (`google-genai` Python SDK의 실험 기능, 비동기 호출만 지원). 초기화한 `ClientSession`을 `tools`에 넣으면 SDK의 자동 함수 호출이 MCP 도구를 실행합니다. 이 방식에서는 토큰이 비서 프로그램 안에만 있습니다.
+
+```python
+import os
+
+from google import genai
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+import httpx2
+
+
+async def ask(question: str) -> str:
+    headers = {"Authorization": f"Bearer {os.environ['BUSAN_METRO_MCP_TOKEN']}"}
+    async with httpx2.AsyncClient(headers=headers) as http_client:
+        async with streamable_http_client(
+            "https://<API 공개 주소>/mcp", http_client=http_client
+        ) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                guide = await session.get_prompt("busan-metro-guide")
+                response = await genai.Client().aio.models.generate_content(
+                    model="<Gemini 모델명>",
+                    contents=question,
+                    config=genai.types.GenerateContentConfig(
+                        system_instruction=guide.messages[0].content.text,
+                        tools=[session],
+                    ),
+                )
+                return response.text
+```
+
+같은 PC에서 실행하면 `streamable_http_client` 대신 `mcp.client.stdio.stdio_client(StdioServerParameters(command="uv", args=["run", "busan-metro-mcp"]))`를 쓸 수 있고 토큰이 필요 없습니다.
+
+**(b) Gemini API가 원격 MCP 서버를 직접 부르는 방식** (Interactions API의 `mcp_server` 도구, Streamable HTTP만 지원). Google 서버가 `/mcp`를 호출하므로 Funnel 공개 주소가 필요하고, `headers`에 넣은 토큰도 Google로 전송됩니다. 서버 이름에는 `-`를 쓰지 않습니다.
+
+```python
+tools = [
+    {
+        "type": "mcp_server",
+        "name": "busan_metro",
+        "url": "https://<API 공개 주소>/mcp",
+        "headers": {"Authorization": "Bearer <BUSAN_METRO_MCP_TOKEN>"},
+    }
+]
+```
+
+연결 확인은 MCP Inspector(`npx @modelcontextprotocol/inspector`)로 같은 주소와 헤더를 넣어 `tools/list`, `tools/call`, `prompts/get`을 직접 호출합니다.

@@ -59,13 +59,14 @@ busan-metro-congestion/
 │   │   ├── aui.py                 # Skill 기반 자연어 질의응답(Ollama Stateless + 세션 격리, 도구 실행부 교체 가능)
 │   │   ├── tools.py               # AUI·MCP 공용 읽기 전용 조회 도구 레지스트리(이름·JSON Schema·실행 함수)
 │   │   ├── prompting.py           # AUI·MCP 공용 런타임 프롬프트(현재 시각·달력표·model-info·도구 규칙)
+│   │   ├── mcp_server.py          # 조회 도구 MCP 서버(stdio 콘솔 스크립트 busan-metro-mcp, /mcp Streamable HTTP 토큰 인증)
 │   │   ├── interpolation.py       # 시간대 예측의 분 단위 보간(구간 중앙 기준 PCHIP, WebUI와 같은 규칙)
 │   │   ├── predictions.py         # predictions.parquet 로드·스키마 검증·조회·혼잡 등급 경계 (mtime 기반 재로드)
 │   │   ├── network.py             # 운행일 하루 전 역 시간대 예측 일괄 조회 (WebUI 대시보드)
 │   │   ├── baseline.py            # 활성 체크포인트 station_profiles.parquet 기반 평시 기준값
 │   │   ├── calendar.py            # calendar_master.parquet 기반 운행일 요일 유형·공휴일
 │   │   ├── ops_status.py          # 활성 모델 지표·최근 운영 실행 매니페스트 읽기 전용 요약
-│   │   ├── rate_limit.py          # 자연어 AUI 클라이언트 IP별 요청 제한 (예외 IP/CIDR 지원)
+│   │   ├── rate_limit.py          # 자연어 AUI·원격 MCP 클라이언트 IP별 요청 제한 (예외 IP/CIDR 지원)
 │   │   ├── stations.py            # station_master.parquet 기반 역 목록
 │   │   ├── schemas.py             # 요청/응답 스키마 (조회 + 자연어 AUI)
 │   │   └── errors.py              # {"code", "message"} 오류 응답 처리

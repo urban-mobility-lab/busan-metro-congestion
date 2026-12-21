@@ -4,6 +4,7 @@
 문서: 서버 실행 후 `/docs` (Swagger UI), `/openapi.json`
 명세: `docs/API_SPEC.md`
 WebUI: 서버 실행 후 `/ui/` (`web/` 정적 파일, `/`는 `/ui/`로 이동)
+MCP: `BUSAN_METRO_MCP_TOKEN`을 설정하면 `/mcp` (Streamable HTTP, Bearer 토큰 필수)
 """
 
 from __future__ import annotations
@@ -11,7 +12,8 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -32,6 +34,12 @@ from busan_metro_congestion.api.calendar import (
     validate_calendar_span,
 )
 from busan_metro_congestion.api.errors import ApiError, register_error_handlers
+from busan_metro_congestion.api.mcp_server import (
+    build_http_transport,
+    build_mcp_server,
+    mcp_rate_limit_from_env,
+    mcp_token_from_env,
+)
 from busan_metro_congestion.api.network import query_network_predictions
 from busan_metro_congestion.api.ops_status import read_ops_status
 from busan_metro_congestion.api.predictions import (
@@ -75,6 +83,7 @@ from busan_metro_congestion.ops.orchestrator import (
 VALID_LINE_NUMS = range(1, 5)
 DEFAULT_WEB_DIR = PROJECT_ROOT / "web"
 WEBUI_MOUNT_PATH = "/ui"
+MCP_HTTP_PATH = "/mcp"
 DEFAULT_CORS_ORIGINS = ("https://urban-mobility-lab.github.io",)
 DEFAULT_CHAT_RATE_LIMIT_PER_MINUTE = 6
 
@@ -123,6 +132,8 @@ def create_app(
     chat_rate_limit_per_minute: int | None = None,
     chat_rate_limit_exempt: Sequence[str] | None = None,
     far_date_notice_days: int | None = None,
+    mcp_token: str | None = None,
+    mcp_rate_limit_per_minute: int | None = None,
 ) -> FastAPI:
     stations = StationRepository(station_master_path)
     store = PredictionStore(predictions_path)
@@ -143,16 +154,17 @@ def create_app(
             far_date_notice_days=notice_days,
         )
     )
+    exempt_networks = parse_exempt_networks(
+        chat_rate_limit_exempt
+        if chat_rate_limit_exempt is not None
+        else _rate_limit_exempt_from_env()
+    )
     chat_limiter = SlidingWindowRateLimiter(
         limit=chat_rate_limit_per_minute
         if chat_rate_limit_per_minute is not None
         else _chat_rate_limit_from_env(),
         window_seconds=60.0,
-        exempt_networks=parse_exempt_networks(
-            chat_rate_limit_exempt
-            if chat_rate_limit_exempt is not None
-            else _rate_limit_exempt_from_env()
-        ),
+        exempt_networks=exempt_networks,
     )
     allowed_origins = (
         list(cors_origins) if cors_origins is not None else _cors_origins_from_env()
@@ -167,7 +179,36 @@ def create_app(
         now_provider=resolved_now,
     )
 
+    resolved_mcp_token = mcp_token if mcp_token is not None else mcp_token_from_env()
+    mcp_transport = None
+    if resolved_mcp_token:
+        mcp_transport = build_http_transport(
+            build_mcp_server(
+                registry=tool_registry,
+                store=store,
+                now_provider=resolved_now,
+                skill_path=skill_path,
+            ),
+            token=resolved_mcp_token,
+            limiter=SlidingWindowRateLimiter(
+                limit=mcp_rate_limit_per_minute
+                if mcp_rate_limit_per_minute is not None
+                else mcp_rate_limit_from_env(),
+                window_seconds=60.0,
+                exempt_networks=exempt_networks,
+            ),
+        )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if mcp_transport is None:
+            yield
+            return
+        async with mcp_transport[1].run():
+            yield
+
     app = FastAPI(
+        lifespan=lifespan,
         title="부산 지하철 혼잡도 예측 결과 조회 및 자연어 AUI API",
         version="1",
         description=(
@@ -324,6 +365,8 @@ def create_app(
         return SessionClearResponse(session_id=session_id, cleared=cleared)
 
     app.include_router(router)
+    if mcp_transport is not None:
+        app.add_route(MCP_HTTP_PATH, mcp_transport[0], include_in_schema=False)
 
     if web_dir is not None and Path(web_dir).is_dir():
 

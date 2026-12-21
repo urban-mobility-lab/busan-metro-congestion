@@ -79,6 +79,8 @@ uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
 | `BUSAN_METRO_CORS_ORIGINS` | `https://urban-mobility-lab.github.io` | 브라우저 호출을 허용할 출처(쉼표 구분). 빈 값이면 CORS 비활성 |
 | `AUI_RATE_LIMIT_PER_MINUTE` | `6` | `POST /api/v1/chat` 클라이언트 IP별 분당 허용 횟수. `0`이면 제한 없음 |
 | `AUI_RATE_LIMIT_EXEMPT` | (없음) | 제한에서 제외할 IP/CIDR(쉼표 구분). 발표용 기기 지정에 사용 |
+| `BUSAN_METRO_MCP_TOKEN` | (없음) | 설정하면 원격 MCP `/mcp`를 엽니다(Bearer 토큰 필수, `docs/API_SPEC.md` 6장). 비어 있으면 열지 않음 |
+| `BUSAN_METRO_MCP_RATE_LIMIT_PER_MINUTE` | `60` | `/mcp` 클라이언트 IP별 분당 요청 수. `0`이면 제한 없음 |
 
 초과 시 `429 RATE_LIMITED`와 `Retry-After` 헤더를 돌려주며, 화면은 남은 시간을 안내합니다. 조회 API(대시보드)는 제한하지 않습니다.
 
