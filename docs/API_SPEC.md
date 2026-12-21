@@ -27,7 +27,10 @@
 | 파일 | 역할 |
 | --- | --- |
 | `api/app.py` | `create_app()` 앱 팩토리, `/api/v1` 라우트 정의, WebUI(`/ui`) 정적 제공 |
-| `api/aui.py` | `skills/busan-metro/SKILL.md` 기반 자연어 AUI 서비스 (Ollama Stateless `/api/chat`, 읽기 전용 4종 도구, 세션 격리) |
+| `api/aui.py` | `skills/busan-metro/SKILL.md` 기반 자연어 AUI 서비스 (Ollama Stateless `/api/chat`, 세션 격리, 도구 실행부 `ToolExecutor` 주입) |
+| `api/tools.py` | AUI·MCP 공용 읽기 전용 조회 도구 레지스트리 (도구 이름·JSON Schema·실행 함수, 허용 목록) |
+| `api/prompting.py` | AUI·MCP 공용 런타임 프롬프트 (현재 KST 시각, 가까운 날짜 달력표, `model-info`, 도구 규칙) |
+| `api/interpolation.py` | 시간대 예측값의 분 단위 보간 (구간 중앙 기준 PCHIP, WebUI `evalPchipAtMins`와 같은 규칙) |
 | `api/predictions.py` | 예측 결과 저장소(Parquet) 로드·스키마 검증·조회, 혼잡 등급 경계 산출 |
 | `api/network.py` | 운행일 하루 전 역 시간대 예측 일괄 조회 |
 | `api/baseline.py` | 활성 체크포인트 `station_profiles.parquet` 기반 평시 기준값 |
@@ -72,6 +75,13 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 - `24`시는 `date`의 운행일에 속하며, `target_datetime`은 익일 `00:00:00`입니다.
 - `generated_at`은 저장소에 naive UTC로 기록되어 있으며, API는 `+09:00` 오프셋이 붙은 KST ISO 8601 문자열로 변환해 반환합니다.
 
+### 2.2.1 예측 거리와 먼 날짜 안내
+
+- `lead_days` = 운행일(`date`) − 배치 생성일(`generated_at`의 KST 날짜), 일 단위입니다. 저장소 컬럼을 추가하지 않고 API가 응답마다 계산합니다.
+- `far_date_notice`는 `lead_days`가 안내 기준 일수 이상이면 `true`입니다. 먼 날짜 예측은 가까운 날짜보다 정확도가 낮을 수 있으므로 화면·자연어 답변이 이를 안내합니다.
+- 안내 기준 일수는 환경 변수 `BUSAN_METRO_FAR_DATE_NOTICE_DAYS`(0 이상 정수, 기본 14) 또는 `create_app(far_date_notice_days=...)`로 정합니다. 정수가 아니거나 음수면 서버 시작 시 실패합니다.
+- 예측 가능 기간의 길이는 고정값이 아니며 항상 `/model-info`의 `available_from`~`available_to`를 따릅니다.
+
 ### 2.3 역 마스터
 
 - `data/reference/station_master.parquet` (1~4호선 114개 역)에서 `station_id`, `station_name`, `line_num`, `lat`, `lng`를 읽습니다.
@@ -113,6 +123,7 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | 422 | `INVALID_REQUEST` | 필수 파라미터 누락, 타입·형식 오류 (예: `date=2026-13-01`) |
 | 422 | `INVALID_HOUR` | `hour`가 1~24 범위 밖 |
 | 422 | `INVALID_LINE` | `line_num`이 1~4 범위 밖 |
+| 422 | `INVALID_TIME` | `/predictions/minutely`의 `time`이 `HH:MM` 형식이 아니거나 05:00~24:00 밖, `step_minutes`가 5·10·15·30이 아님 |
 | 422 | `DATE_OUT_OF_RANGE` | 저장소에 해당 역·날짜의 예측이 없음 (예측 가능 기간 밖) |
 | 422 | `INVALID_DATE_RANGE` | `/calendar`의 `date_to`가 `date_from`보다 앞서거나 기간이 92일 초과 |
 | 503 | `PREDICTION_NOT_READY` | 저장소 파일 부재·빈 저장소·스키마 계약 위반, 처리 중 예기치 못한 오류 |
@@ -242,6 +253,8 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
   "date": "2026-12-01",
   "model_version": "0.1.0-set1-sample",
   "generated_at": "2026-11-25T19:00:00+09:00",
+  "lead_days": 6,
+  "far_date_notice": false,
   "predictions": [
     {
       "hour": 8,
@@ -263,6 +276,8 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | `date` | string (date) | 조회 운행일 |
 | `model_version` | string | 해당 행들의 `model_version` |
 | `generated_at` | string (date-time, KST) | 해당 행들의 배치 생성 시각 |
+| `lead_days` | integer | 예측 거리 (2.2.1) |
+| `far_date_notice` | boolean | 먼 날짜 안내 여부 (2.2.1) |
 | `predictions` | `HourlyPrediction[]` | 요청 시간대 순서의 예측 목록 |
 
 `HourlyPrediction`
@@ -289,6 +304,60 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | `date=2027-01-01` | `422 DATE_OUT_OF_RANGE` — `"2027-01-01은(는) 예측 가능 기간(2026-12-01 ~ 2026-12-05)을 벗어났습니다."` |
 | 저장소 부재·빈 저장소 | `503 PREDICTION_NOT_READY` — `"예측 모델이 준비되지 않았습니다. 잠시 후 다시 시도해 주세요."` |
 
+### 4.4.1 `GET /api/v1/predictions/minutely`
+
+한 역·한 운행일의 시간대 예측을 분 단위로 보간해 반환합니다. 자연어 AUI의 `get_predictions_by_minute` 도구와 같은 조회 로직(`tools.query_minute_predictions`)을 씁니다.
+
+| 파라미터 | 형식 | 설명 |
+| --- | --- | --- |
+| `station_id` | int, 필수 | 역 번호 |
+| `date` | `YYYY-MM-DD`, 필수 | 조회 운행일 (KST) |
+| `time` | `HH:MM`, 반복 가능 | 특정 시각 (05:00~24:00). 중복 제거 후 오름차순. 있으면 `step_minutes`는 쓰지 않음 |
+| `step_minutes` | int | `time`이 없을 때 슬롯 간격: 5, 10, 15, 30 (기본 10). 05:00부터 24:00까지 |
+
+**보간 규칙** (`api/interpolation.py`, WebUI와 동일)
+
+- 시간대 h의 예측값(h시~h+1시 합계)을 구간 중앙 **h:30**에 두고 Fritsch–Carlson 단조 3차 Hermite(PCHIP)로 잇습니다. 매시 30분 값은 그 시간대 예측값(정수 반올림)과 같고, 그 밖의 시각은 인접한 두 시간대 값 사이에 있습니다.
+- 값은 **그 시각 무렵의 시간당 환산 인원**(`basis: "hourly_rate"`)이며 "그 몇 분 동안의 인원"이 아닙니다. 분 단위 값을 더해 합계를 만들지 않습니다.
+- 입력은 0 이상 정수로 반올림(JavaScript `Math.round`와 동일)한 뒤 보간하고 결과도 정수입니다. 05:00~05:29는 4·5시간대 사이, 23:30 이후(24:00 포함)는 23·24시간대 사이 값입니다.
+- 혼잡 등급은 포함하지 않습니다.
+
+**응답 200** — `MinutePredictionResponse`
+
+```json
+{
+  "station_id": 119,
+  "station_name": "서면",
+  "line_num": 1,
+  "lat": 35.158282,
+  "lng": 129.059556,
+  "date": "2026-12-01",
+  "model_version": "0.1.0-set1-sample",
+  "generated_at": "2026-11-25T19:00:00+09:00",
+  "lead_days": 6,
+  "far_date_notice": false,
+  "method": "pchip",
+  "anchor": "hour_center",
+  "basis": "hourly_rate",
+  "step_minutes": null,
+  "slots": [
+    {"time": "08:10", "target_datetime": "2026-12-01T08:10:00+09:00", "value": 3992, "is_interpolated": true, "source_hours": [7, 8]},
+    {"time": "08:30", "target_datetime": "2026-12-01T08:30:00+09:00", "value": 4196, "is_interpolated": false, "source_hours": [8]}
+  ],
+  "summary": {"count": 2, "peak_slot": {"time": "08:30", "value": 4196}, "quiet_top3_slots_06_22": null}
+}
+```
+
+| 필드 | 설명 |
+| --- | --- |
+| `slots[].time` | `HH:MM`. `24:00`의 `target_datetime`은 익일 00:00 |
+| `slots[].is_interpolated` | 매시 30분이면 `false` (시간대 예측값과 동일) |
+| `slots[].source_hours` | 보간에 쓰인 시간대 (1~24) |
+| `summary.peak_slot` | 값이 가장 큰 슬롯 (같으면 이른 시각) |
+| `summary.quiet_top3_slots_06_22` | 06:00~21:59 슬롯 중 값이 작은 3개. 간격 조회일 때만 제공, `time` 조회면 `null` |
+
+**오류**: `404 STATION_NOT_FOUND`, `422 INVALID_TIME`, `422 INVALID_REQUEST`, `422 DATE_OUT_OF_RANGE`, `503 PREDICTION_NOT_READY`
+
 ### 4.5 `GET /api/v1/predictions/network`
 
 한 운행일의 저장소 전 역 시간대 1~24 예측을 한 번에 반환합니다. WebUI 대시보드가 역사별 조회와 경로 혼잡도 계산에 사용합니다.
@@ -306,6 +375,8 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
   "day_type": "sunday_holiday",
   "model_version": "0.2.0-gapsafe77-20261201T075143Z",
   "generated_at": "2026-12-01T16:54:34+09:00",
+  "lead_days": 24,
+  "far_date_notice": true,
   "congestion_thresholds": {"moderate": 507.2, "caution": 1105.1, "crowded": 2048.1},
   "stations": [
     {
@@ -322,6 +393,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | 필드 | 설명 |
 | --- | --- |
 | `weekday`, `is_weekend`, `is_holiday`, `day_type` | `CalendarDay`와 동일 (4.6 참고) |
+| `lead_days`, `far_date_notice` | 예측 거리와 먼 날짜 안내 여부 (2.2.1) |
 | `congestion_thresholds` | 저장소 전체 운행 시간대(05~24시) 예측값 p50·p78·p92. WebUI의 여유/보통/주의/혼잡 **상대 등급** 경계이며 혼잡률이 아닙니다 |
 | `stations[].predicted_passengers` | 시간대 1~24 예측 승객 수 (index 0 = 01~02시, 23 = 익일 00~01시, 소수 첫째 자리) |
 | `stations[].baseline_passengers` | 활성 체크포인트 `station_profiles.parquet`의 같은 `day_type` 학습 기간 평균. 프로파일 부재·손상·해당 역 누락 시 `null` |
@@ -362,10 +434,21 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 
 ### 4.8 `POST /api/v1/chat`
 
-`skills/busan-metro/SKILL.md` 규칙과 읽기 전용 예측 조회 도구 4종(`get_model_info`, `search_stations`, `list_stations`, `get_predictions`)을 연결해 로컬 LLM(Ollama) 기반 자연어 질의응답을 수행합니다.
+`skills/busan-metro/SKILL.md` 규칙과 `api/tools.py` 레지스트리의 읽기 전용 도구를 연결해 로컬 LLM(Ollama) 기반 자연어 질의응답을 수행합니다.
 
-- 매 요청마다 `SKILL.md`, 현재 KST 시각 기준 14일 달력 표, 현재 `model-info`를 시스템 프롬프트에 주입하고 Ollama Stateless `/api/chat`만 호출합니다.
+| 도구 | 대응 REST | 용도 |
+| --- | --- | --- |
+| `get_model_info` | `GET /model-info` | 모델 버전·예측 가능 기간 재확인 |
+| `search_stations` | — | 역 이름·별칭·부분 일치 검색 (`SKILL.md` 3장 규칙) |
+| `list_stations` | `GET /stations` | 호선별 역 목록 |
+| `get_predictions` | `GET /predictions` | 시간대별 예측 + 결정론적 `summary` |
+| `get_predictions_by_minute` | `GET /predictions/minutely` | 분 단위 보간값 (`times` 배열 또는 `step_minutes`) + `peak_slot`·`quiet_top3_slots_06_22` |
+| `get_calendar` | `GET /calendar` | 날짜 범위의 요일·공휴일 + `weekday_ko`, `days_from_today`, `in_prediction_range` (달력 마스터 밖 날짜도 `is_holiday: null`로 포함) |
+
+- 매 요청마다 `SKILL.md`, 현재 KST 시각, 가까운 날짜 해석용 달력 표(오늘부터 14일), 현재 `model-info`를 시스템 프롬프트에 주입하고 Ollama Stateless `/api/chat`만 호출합니다. 달력 표는 예측 가능 기간이 아니며, 표 밖 날짜는 `get_calendar`로 해석합니다.
 - `get_predictions` 도구 응답에는 다항 합산 오차 방지를 위한 결정론적 `summary`(`selected_sum_rounded`, `daily_sum_05_24_rounded`, `quiet_top3_06_21`, `peak_hour_05_24`)가 포함됩니다.
+- '8시 10분'처럼 1시간보다 짧은 단위 질문은 `get_predictions_by_minute`를 쓰고, 값을 'HH:MM 무렵 시간당 약 N명(시간대 예측을 보간한 값)'으로 말하도록 프롬프트에서 지시합니다.
+- 예측 응답의 `far_date_notice`가 `true`면 답변에 정확도 안내를 한 줄 덧붙이도록 프롬프트에서 지시합니다.
 - 허용 목록 외 도구 호출은 `403 TOOL_NOT_ALLOWED`로 차단하며, GPU 학습 락(`.gpu.lock`) 활성화 중에는 LLM을 호출하지 않고 `503 MODEL_UPDATING`을 반환합니다.
 
 **Request Body** — `ChatRequest`
@@ -420,4 +503,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | 경계 조건 | 미존재 역(`404`), 저장소 기간 밖 날짜(`422`), `hour` 0·25(`422`), `line_num` 5(`422`), 필수 파라미터 누락·형식 오류(`422`) |
 | 실패 경로 | 저장소 파일 부재·0행·컬럼 불일치(`503`), 실패 후 파일 생성 시 정상 복구, 파일 교체 시 재로드 |
 | 공통 | 미정의 경로 `404`, `POST` `405`, 모든 오류 본문이 `{"code", "message"}` |
+| 장기 예측 대응 (`tests/test_aui_long_horizon.py`) | `get_calendar`와 `/calendar` 일치, 달력 마스터 밖 날짜, 92일·역순 범위 거부, 저장소 미준비 시 기간 정보 `null`, `lead_days`·`far_date_notice` 경계(세 엔드포인트 공통), 기준 일수 환경 변수 검증 |
+| 분 단위 보간 (`tests/test_minute_predictions.py`) | WebUI `evalPchipAtMins` 실행값과 일치(자정 넘김 포함), 매시 30분 = 시간대 예측값, 단조 범위, 24:00 익일 처리, `peak_slot`·한산 3개, 시각·간격 오류(`INVALID_TIME`), 도구 응답 = REST 응답, 채팅 경유 호출과 시간당 환산 규칙 |
+| 도구 레지스트리 (`tests/test_aui_tools.py`) | 중복 이름 거부, 미허용 도구 `403 TOOL_NOT_ALLOWED`, 핸들러 오류의 구조화, 스키마 정합성, 주입한 `ToolExecutor` 경유 실행 |
 | WebUI 연동 | 노선망 예측 24시간 정합성, 운행 외 시간대가 등급 경계에 무영향, 요일 유형별 기준값·활성 포인터·손상 프로파일 `null`, 공휴일 판정, 달력 기간 검증, 운영 산출물 유무·손상, `/ui` 정적 제공과 `app.js` 호출 경로-라우트 일치 |

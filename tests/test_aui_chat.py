@@ -20,24 +20,33 @@ from fastapi.testclient import TestClient
 
 from busan_metro_congestion.api.app import create_app
 from busan_metro_congestion.api.aui import (
-    _AMBIGUOUS_ALIASES,
-    _STATION_ALIASES,
-    AUI_ALLOWED_TOOLS,
     AuiChatService,
     LlmUnavailableError,
     OllamaChatClient,
     SessionStore,
-    build_calendar_table,
+)
+from busan_metro_congestion.api.errors import ApiError
+from busan_metro_congestion.api.predictions import KST, PredictionStore
+from busan_metro_congestion.api.prompting import build_calendar_table
+from busan_metro_congestion.api.stations import StationRepository
+from busan_metro_congestion.api.tools import (
+    AMBIGUOUS_ALIASES,
+    STATION_ALIASES,
     query_station_predictions,
     search_stations_structured,
     summarize_predictions,
 )
-from busan_metro_congestion.api.errors import ApiError
-from busan_metro_congestion.api.predictions import KST, PredictionStore
-from busan_metro_congestion.api.stations import StationRepository
 from busan_metro_congestion.config import SAMPLES_DIR
 
 SAMPLE_PATH = SAMPLES_DIR / "predictions" / "predictions_sample.parquet"
+PREDICTION_TOOLS = {
+    "get_model_info",
+    "search_stations",
+    "list_stations",
+    "get_predictions",
+    "get_predictions_by_minute",
+    "get_calendar",
+}
 FIXED_NOW = dt.datetime(2026, 11, 30, 19, 0, 0, tzinfo=KST)
 
 
@@ -202,14 +211,14 @@ def test_search_stations_structured_rules() -> None:
 def test_all_registered_station_aliases_resolve_cleanly() -> None:
     """등록된 공식 별칭과 모호 지명이 실제 역 마스터와 모두 유효하게 매핑된다."""
     repo = StationRepository()
-    for alias, expected_name in _STATION_ALIASES.items():
+    for alias, expected_name in STATION_ALIASES.items():
         res = search_stations_structured(repo, query=alias)
         assert res["match_type"] == "alias", f"별칭 매핑 실패: {alias}"
         assert res["alias_resolved_to"] == expected_name
         assert res["matches"], f"역 마스터에 없는 별칭 대상: {alias} -> {expected_name}"
         assert all(m["station_name"] == expected_name for m in res["matches"])
 
-    for alias, expected_names in _AMBIGUOUS_ALIASES.items():
+    for alias, expected_names in AMBIGUOUS_ALIASES.items():
         res = search_stations_structured(repo, query=alias)
         assert res["match_type"] == "ambiguous_alias", f"모호 지명 매핑 실패: {alias}"
         assert {m["station_name"] for m in res["matches"]} == set(expected_names)
@@ -324,8 +333,8 @@ def test_chat_tool_calling_and_summary_injection(
     ]
     assert all(tc["status_code"] == 200 for tc in body["tool_calls"])
 
-    # LLM에 전달된 도구 스키마가 정확히 Allowlist 4종인지 검증
-    assert set(fake_llm.recorded_calls[0]["tool_names"]) == AUI_ALLOWED_TOOLS
+    # LLM에 전달된 도구 스키마가 정확히 읽기 전용 허용 목록인지 검증
+    assert set(fake_llm.recorded_calls[0]["tool_names"]) == PREDICTION_TOOLS
 
     # 시스템 프롬프트에 SKILL.md 본문, KST 변환 달력 표(2026-12-01=오늘), model-info 선주입 검증
     first_sys = fake_llm.recorded_calls[0]["messages"][0]["content"]

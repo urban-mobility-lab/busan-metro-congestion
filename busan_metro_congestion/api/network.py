@@ -8,8 +8,10 @@ from busan_metro_congestion.api.baseline import BaselineProfileStore
 from busan_metro_congestion.api.calendar import DAY_TYPE_CODES, CalendarRepository
 from busan_metro_congestion.api.errors import ApiError
 from busan_metro_congestion.api.predictions import (
+    DEFAULT_FAR_DATE_NOTICE_DAYS,
     PredictionStore,
     PredictionStoreUnavailableError,
+    forecast_lead,
     utc_naive_to_kst,
 )
 from busan_metro_congestion.api.schemas import (
@@ -27,6 +29,7 @@ def query_network_predictions(
     calendar: CalendarRepository,
     baselines: BaselineProfileStore,
     date: dt.date,
+    far_date_notice_days: int = DEFAULT_FAR_DATE_NOTICE_DAYS,
 ) -> NetworkPredictionResponse:
     info = store.info()
     rows = store.query_date(date)
@@ -64,10 +67,14 @@ def query_network_predictions(
         )
 
     latest = rows.sort("generated_at").row(-1, named=True)
+    generated_at = utc_naive_to_kst(latest["generated_at"])
+    lead_days, far_date_notice = forecast_lead(date, generated_at, far_date_notice_days)
     return NetworkPredictionResponse(
         **day.model_dump(),
         model_version=str(latest["model_version"]),
-        generated_at=utc_naive_to_kst(latest["generated_at"]),
+        generated_at=generated_at,
+        lead_days=lead_days,
+        far_date_notice=far_date_notice,
         congestion_thresholds=CongestionThresholds(**store.congestion_thresholds()),
         stations=stations,
     )

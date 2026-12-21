@@ -7,6 +7,7 @@ from pathlib import Path
 
 import polars as pl
 
+from busan_metro_congestion.api.errors import ApiError
 from busan_metro_congestion.api.schemas import CalendarDay
 from busan_metro_congestion.config import REFERENCE_DATA_DIR
 from busan_metro_congestion.preprocess.gap_safe import add_day_type
@@ -16,6 +17,18 @@ MAX_CALENDAR_SPAN_DAYS = 92
 
 DAY_TYPE_LABELS = {0: "weekday", 1: "saturday", 2: "sunday_holiday"}
 DAY_TYPE_CODES = {label: code for code, label in DAY_TYPE_LABELS.items()}
+
+
+def validate_calendar_span(date_from: dt.date, date_to: dt.date) -> None:
+    """`date_from` <= `date_to`이고 기간이 `MAX_CALENDAR_SPAN_DAYS`일 이내인지 확인한다."""
+    span = (date_to - date_from).days
+    if span < 0 or span >= MAX_CALENDAR_SPAN_DAYS:
+        raise ApiError(
+            422,
+            "INVALID_DATE_RANGE",
+            "date_to는 date_from 이후여야 하며 조회 기간은 "
+            f"최대 {MAX_CALENDAR_SPAN_DAYS}일입니다.",
+        )
 
 
 class CalendarRepository:

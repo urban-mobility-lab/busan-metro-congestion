@@ -32,7 +32,67 @@ class PredictionResponse(Station):
     date: dt.date = Field(description="조회 운행일 (KST)")
     model_version: str = Field(description="모델 버전")
     generated_at: dt.datetime = Field(description="배치 생성 시각 (KST)")
+    lead_days: int = Field(
+        description="예측 거리: 운행일 - 배치 생성일 (KST 날짜 기준 일수)"
+    )
+    far_date_notice: bool = Field(
+        description=(
+            "예측 거리가 안내 기준 일수 이상이면 true. "
+            "먼 날짜 예측은 가까운 날짜보다 정확도가 낮을 수 있음을 안내한다"
+        )
+    )
     predictions: list[HourlyPrediction]
+
+
+class MinuteSlot(BaseModel):
+    time: str = Field(description="시각 HH:MM (KST). 24:00은 다음 날 00:00")
+    target_datetime: dt.datetime = Field(description="시각 (KST)")
+    value: int = Field(
+        ge=0,
+        description="그 시각 무렵의 시간당 환산 승객 수 (그 몇 분 동안의 인원이 아님)",
+    )
+    is_interpolated: bool = Field(
+        description="보간값이면 true. 매시 30분은 시간대 예측값과 같아 false"
+    )
+    source_hours: list[int] = Field(description="보간에 쓰인 시간대 (1~24)")
+
+
+class MinuteSlotValue(BaseModel):
+    time: str = Field(description="시각 HH:MM (KST)")
+    value: int = Field(ge=0, description="시간당 환산 승객 수")
+
+
+class MinuteSummary(BaseModel):
+    count: int = Field(description="슬롯 수")
+    peak_slot: MinuteSlotValue = Field(
+        description="값이 가장 큰 슬롯 (같으면 이른 시각)"
+    )
+    quiet_top3_slots_06_22: list[MinuteSlotValue] | None = Field(
+        description=(
+            "06:00~21:59 슬롯 중 값이 작은 3개. "
+            "간격(step_minutes) 조회일 때만 제공하고 특정 시각(times) 조회는 null"
+        )
+    )
+
+
+class MinutePredictionResponse(Station):
+    date: dt.date = Field(description="조회 운행일 (KST)")
+    model_version: str = Field(description="모델 버전")
+    generated_at: dt.datetime = Field(description="배치 생성 시각 (KST)")
+    lead_days: int = Field(
+        description="예측 거리: 운행일 - 배치 생성일 (KST 날짜 기준 일수)"
+    )
+    far_date_notice: bool = Field(description="먼 날짜 안내 여부")
+    method: Literal["pchip"] = Field(description="보간 방법 (단조 3차 Hermite)")
+    anchor: Literal["hour_center"] = Field(
+        description="시간대 h의 예측값을 h:30에 두고 보간"
+    )
+    basis: Literal["hourly_rate"] = Field(description="값의 의미: 시간당 환산 인원")
+    step_minutes: int | None = Field(
+        description="슬롯 간격(분). 특정 시각(times) 조회면 null"
+    )
+    slots: list[MinuteSlot]
+    summary: MinuteSummary
 
 
 class ModelInfo(BaseModel):
@@ -138,6 +198,15 @@ class StationDayPrediction(BaseModel):
 class NetworkPredictionResponse(CalendarDay):
     model_version: str = Field(description="모델 버전")
     generated_at: dt.datetime = Field(description="배치 생성 시각 (KST)")
+    lead_days: int = Field(
+        description="예측 거리: 운행일 - 배치 생성일 (KST 날짜 기준 일수)"
+    )
+    far_date_notice: bool = Field(
+        description=(
+            "예측 거리가 안내 기준 일수 이상이면 true. "
+            "먼 날짜 예측은 가까운 날짜보다 정확도가 낮을 수 있음을 안내한다"
+        )
+    )
     congestion_thresholds: CongestionThresholds = Field(
         description="저장소 전체 운행 시간대(05~24시) 예측값 분위수 기반 상대 등급 경계"
     )
