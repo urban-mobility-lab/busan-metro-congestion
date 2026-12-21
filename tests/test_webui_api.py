@@ -523,6 +523,13 @@ def test_webui_route_chart_renders_route_profile(tmp_path: Path) -> None:
     assert "function renderRouteChart(" in script
     assert "baseline_passengers: basePax" in script
     assert "function renderStationDetail(" not in script
+    # 호버 안내선이 막대를 관통하지 않고 상단까지만 연결되는지 확인
+    route_fn = script.split("function drawRouteProfileCanvas(", 1)[1].split(
+        "function buildSlots(", 1
+    )[0]
+    assert "topYs[hoverIdx] - 50" in route_fn
+    assert "baseY - 50" not in route_fn
+    assert "rgba(100, 116, 139, 0.42)" in route_fn
 
 
 # ---------------------------------------------------------------------------
