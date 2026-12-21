@@ -288,6 +288,7 @@
       const slotMins = Math.round(arrMins / 10) * 10;
       const hBucket = hourBucketFromMins(arrMins);
       const pax = getSmoothPax(dateStr, step.id, slotMins);
+      const basePax = getSmoothBaseline(dateStr, step.id, slotMins);
       return {
         station_id: step.id,
         station_name: st.name,
@@ -301,6 +302,7 @@
         hour_shifted: hBucket !== baseHour,
         is_transfer: step.isTransfer,
         predicted_passengers: pax,
+        baseline_passengers: basePax,
         level: getLevel(pax),
       };
     });
@@ -946,6 +948,255 @@
     }
   }
 
+  // 이동 경로 상 혼잡도 추이 Canvas 차트 (경유 역 순서별 막대 + 추이선 + 평시 기준 + 양방향 선택)
+  const _routeCanvasState = new WeakMap();
+  function renderRouteProfileCanvas(container, cfg) {
+    let st = _routeCanvasState.get(container);
+    if (!st) {
+      const canvas = document.createElement('canvas');
+      canvas.className = 'chart-canvas';
+      canvas.style.cursor = 'pointer';
+      container.innerHTML = '';
+      container.appendChild(canvas);
+      st = { canvas, cfg, hoverIdx: -1 };
+      _routeCanvasState.set(container, st);
+      const hitIdx = e => {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const { padL, stepPx, count } = st.geom || {};
+        if (!count || mx < padL || mx >= padL + stepPx * count) return -1;
+        return Math.max(0, Math.min(count - 1, Math.floor((mx - padL) / stepPx)));
+      };
+      canvas.addEventListener('pointermove', e => {
+        if (e.pointerType !== 'mouse') return;
+        const idx = hitIdx(e);
+        if (idx !== st.hoverIdx) { st.hoverIdx = idx; drawRouteProfileCanvas(st); }
+      });
+      canvas.addEventListener('pointerdown', e => {
+        const idx = hitIdx(e);
+        if (idx >= 0) {
+          st.hoverIdx = idx;
+          if (st.cfg && typeof st.cfg.onSelect === 'function') st.cfg.onSelect(idx);
+          else drawRouteProfileCanvas(st);
+        }
+      });
+      canvas.addEventListener('pointerleave', e => {
+        if (e.pointerType === 'mouse' && st.hoverIdx !== -1) {
+          st.hoverIdx = -1;
+          drawRouteProfileCanvas(st);
+        }
+      });
+      new ResizeObserver(() => drawRouteProfileCanvas(st)).observe(container);
+    }
+    if (st.cfg && st.cfg.stops !== cfg.stops) st.hoverIdx = -1;
+    st.cfg = cfg;
+    drawRouteProfileCanvas(st);
+  }
+
+  function shortStationLabel(name) {
+    return name.length > 5 ? `${name.slice(0, 5)}…` : name;
+  }
+
+  function drawRouteProfileCanvas(st) {
+    const { canvas, cfg, hoverIdx } = st;
+    if (!cfg || !cfg.stops || !cfg.stops.length) return;
+    const W = canvas.parentElement.clientWidth;
+    const H = canvas.parentElement.clientHeight;
+    if (W < 40 || H < 40) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, W, H);
+
+    const stops = cfg.stops;
+    const count = stops.length;
+    const padL = 50, padR = 18, padT = 58, padB = 46;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const baseY = padT + plotH;
+
+    const stepPx = plotW / count;
+    let barW = Math.max(6, Math.min(34, Math.floor(stepPx * 0.56)));
+    if (barW >= stepPx) barW = Math.max(2, Math.floor(stepPx - 1));
+    const barCenter = i => padL + stepPx * (i + 0.5);
+    const barLeft = i => barCenter(i) - barW / 2;
+    st.geom = { padL, stepPx, count };
+
+    const rawMax = Math.max(
+      ...stops.map(s => Math.max(s.predicted_passengers, s.baseline_passengers ?? 0)),
+      100,
+    );
+    const step = rawMax <= 1000 ? 250 : (rawMax <= 2500 ? 500 : (rawMax <= 5000 ? 1000 : 2000));
+    const yMax = Math.ceil(rawMax / step) * step;
+
+    // 수평 격자선 + Y축 눈금
+    ctx.save();
+    for (let k = 0; k <= 4; k++) {
+      const frac = k / 4;
+      const y = Math.round(padT + plotH * (1 - frac)) + 0.5;
+      ctx.strokeStyle = k === 0 ? '#cbd5e1' : '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.setLineDash(k === 0 ? [] : [4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+      ctx.fillStyle = '#64748b';
+      ctx.font = '700 11px Pretendard, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(Math.round(yMax * frac).toLocaleString(), padL - 8, y);
+    }
+    ctx.restore();
+
+    // 환승 구간 표시선
+    ctx.save();
+    for (let i = 0; i < count; i++) {
+      if (!stops[i].is_transfer) continue;
+      const tx = Math.round(barCenter(i)) + 0.5;
+      ctx.strokeStyle = 'rgba(168, 85, 247, 0.55)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(tx, padT);
+      ctx.lineTo(tx, baseY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#7e22ce';
+      ctx.font = '800 9.5px Pretendard, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('환승', tx, padT - 2);
+    }
+    ctx.restore();
+
+    // 경유 역별 혼잡도 막대 + 평시 기준 오버레이
+    const radius = barW >= 12 ? 5 : 2;
+    const topYs = [];
+    for (let i = 0; i < count; i++) {
+      const s = stops[i];
+      const bx = barLeft(i);
+      const pH = Math.max(2, Math.round((s.predicted_passengers / yMax) * plotH));
+      const topY = baseY - pH;
+      topYs.push(topY);
+
+      ctx.fillStyle = s.level.color;
+      ctx.beginPath();
+      ctx.roundRect(bx, topY, barW, pH, [radius, radius, 0, 0]);
+      ctx.fill();
+
+      if (s.baseline_passengers !== null && s.baseline_passengers !== undefined) {
+        const bH = Math.max(2, Math.round((s.baseline_passengers / yMax) * plotH));
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.17)';
+        ctx.beginPath();
+        ctx.roundRect(bx, baseY - bH, barW, bH, [radius, radius, 0, 0]);
+        ctx.fill();
+      }
+
+      if (i === cfg.selectedIdx) {
+        ctx.save();
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(bx + 1, topY + 1, Math.max(2, barW - 2), Math.max(2, pH - 1), [radius, radius, 0, 0]);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 경로 이동 순서 추이선 + 정점 마커
+    if (count > 1) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let i = 0; i < count; i++) {
+        const cx = barCenter(i);
+        if (i === 0) ctx.moveTo(cx, topYs[i]);
+        else ctx.lineTo(cx, topYs[i]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    for (let i = 0; i < count; i++) {
+      const cx = barCenter(i);
+      const r = i === cfg.selectedIdx ? 5 : 3.2;
+      ctx.save();
+      ctx.fillStyle = stops[i].level.color;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(cx, topYs[i], r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // X축 라벨 (역명 + 도착 시각, 겹침 방지 간격 적용)
+    const maxLabels = Math.max(2, Math.floor(plotW / 58));
+    const labelStep = count <= maxLabels ? 1 : Math.ceil((count - 1) / (maxLabels - 1));
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let i = 0; i < count; i++) {
+      const isEdge = i === 0 || i === count - 1;
+      const showByStep = i % labelStep === 0 && (count - 1 - i) >= Math.ceil(labelStep / 2);
+      if (!isEdge && !showByStep) continue;
+      const cx = barCenter(i);
+      const s = stops[i];
+      const highlight = isEdge || i === cfg.selectedIdx;
+      ctx.font = highlight ? '800 10.5px Pretendard, sans-serif' : '700 10.5px Pretendard, sans-serif';
+      ctx.fillStyle = highlight ? '#0f172a' : '#475569';
+      ctx.fillText(shortStationLabel(s.station_name), cx, baseY + 8);
+      ctx.font = '600 10px "JetBrains Mono", Consolas, monospace';
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(s.arrival_time, cx, baseY + 23);
+    }
+    ctx.restore();
+
+    // 선택된 경유 역 고정 핀
+    if (cfg.selectedIdx >= 0 && cfg.selectedIdx < count) {
+      const s = stops[cfg.selectedIdx];
+      const cx = barCenter(cfg.selectedIdx);
+      const prefix = cfg.selectedIdx === cfg.peakIdx ? '최혼잡 · ' : '';
+      ctx.save();
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(cx - 1, 24, 2, Math.max(0, topYs[cfg.selectedIdx] - 24));
+      ctx.restore();
+      drawPill(
+        ctx,
+        cx,
+        4,
+        `${prefix}${s.station_name} ${s.arrival_time} · ${s.predicted_passengers.toLocaleString()}명`,
+        '#0f172a',
+        W,
+      );
+    }
+
+    // 호버 경유 역 안내선 + 툴팁
+    if (hoverIdx >= 0 && hoverIdx < count && hoverIdx !== cfg.selectedIdx) {
+      const s = stops[hoverIdx];
+      const cx = barCenter(hoverIdx);
+      ctx.save();
+      ctx.fillStyle = '#4f46e5';
+      ctx.fillRect(cx - 1, 50, 2, baseY - 50);
+      ctx.restore();
+      drawPill(
+        ctx,
+        cx,
+        30,
+        `${s.station_name} (${s.arrival_time}) · ${s.predicted_passengers.toLocaleString()}명 · ${s.level.label}`,
+        '#4f46e5',
+        W,
+      );
+    }
+  }
+
   function buildSlots(dateStr, stationId, stepMins) {
     const slots = [];
     if (stepMins === 60) {
@@ -1135,32 +1386,32 @@
     document.querySelectorAll('#route-presets .preset-chip').forEach(c => c.classList.remove('active'));
   }
 
-  function renderStationDetail(stop, dateStr) {
-    const st = state.stationById.get(stop.station_id);
+  function renderRouteChart(res, selectedStopIdx, dateStr, onSelectStop) {
+    const origin = res.stops[0];
+    const dest = res.stops[res.stops.length - 1];
+    const selectedStop = res.stops[selectedStopIdx] || res.peakStop;
+    const peakIdx = res.stops.indexOf(res.peakStop);
     const dInfo = getDateInfo(dateStr);
+
     document.getElementById('detail-title').innerHTML =
-      `<span class="line-dot l${st.line}">${st.line}</span> ${escapeHtml(st.name)}역 10분 단위 예측 승하차 인원`;
+      `<span class="line-dot l${origin.line_num}">${origin.line_num}</span> ${escapeHtml(origin.station_name)}` +
+      ` → <span class="line-dot l${dest.line_num}">${dest.line_num}</span> ${escapeHtml(dest.station_name)} 이동 경로 혼잡도`;
     document.getElementById('detail-badge').textContent =
-      `도착 ${stop.arrival_time} (${stop.slot_time} 기준) · ${stop.predicted_passengers.toLocaleString()}명 (${stop.level.label})`;
+      `${selectedStop.station_name} (${selectedStop.arrival_time}) · ${selectedStop.predicted_passengers.toLocaleString()}명 (${selectedStop.level.label})`;
     const dateBadge = document.getElementById('detail-date-badge');
     dateBadge.textContent = dInfo ? formatCalendarDate(dInfo) : dateStr;
     dateBadge.className = `badge slate ${getDateColorClass(dInfo)}`;
 
-    const slots = buildSlots(dateStr, stop.station_id, 10);
-    let peakIdx = 0, pinIdx = -1;
-    for (let k = 0; k < slots.length; k++) {
-      if (slots[k].pax > slots[peakIdx].pax) peakIdx = k;
-      if (slots[k].mins === stop.slot_mins) pinIdx = k;
-    }
     document.getElementById('detail-sub').innerHTML =
-      `최혼잡 피크: <b>${slots[peakIdx].label} (${slots[peakIdx].pax.toLocaleString()}명)</b> · ` +
-      `도착 시각(<b>${stop.arrival_time}</b>) 세로 기준선 표시`;
-    renderCrispBarCanvas(document.getElementById('station-chart'), {
-      slots,
-      showYAxis: false,
-      xLabelStepHours: 2,
-      pinIdx,
-      pinLabel: `${stop.arrival_time} · ${stop.predicted_passengers.toLocaleString()}명`,
+      `경유 <b>${res.stops.length}개 역</b> 도착 시각 기준 추이 · ` +
+      `최혼잡 <b>${escapeHtml(res.peakStop.station_name)} (${res.peakStop.arrival_time}, ${res.peakStop.predicted_passengers.toLocaleString()}명)</b> · ` +
+      `경로 평균 <b>${res.avgPax.toLocaleString()}명</b>`;
+
+    renderRouteProfileCanvas(document.getElementById('station-chart'), {
+      stops: res.stops,
+      selectedIdx: selectedStopIdx,
+      peakIdx,
+      onSelect: onSelectStop,
     });
   }
 
@@ -1192,6 +1443,15 @@
     const scaleMax = Math.max((state.thresholds ? state.thresholds.crowded : 0) * 1.8, maxRoutePax);
     let selectedStopIdx = res.stops.indexOf(res.peakStop);
 
+    const selectStop = (idx, scrollRow) => {
+      selectedStopIdx = idx;
+      [...listEl.children].forEach((c, i) => c.classList.toggle('selected', i === idx));
+      if (scrollRow && listEl.children[idx]) {
+        listEl.children[idx].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+      renderRouteChart(res, selectedStopIdx, dateStr, i => selectStop(i, true));
+    };
+
     res.stops.forEach((s, idx) => {
       const row = document.createElement('div');
       row.className = 'route-stop' + (idx === selectedStopIdx ? ' selected' : '') + (s.is_transfer ? ' is-transfer' : '');
@@ -1212,18 +1472,14 @@
         <div class="stop-pax">${s.predicted_passengers.toLocaleString()}명</div>
         <span class="lvl-pill ${s.level.cls}">${s.level.label}</span>
       `;
-      row.addEventListener('click', () => {
-        selectedStopIdx = idx;
-        [...listEl.children].forEach((c, i) => c.classList.toggle('selected', i === idx));
-        renderStationDetail(s, dateStr);
-      });
+      row.addEventListener('click', () => selectStop(idx, false));
       listEl.appendChild(row);
     });
 
-    renderStationDetail(res.stops[selectedStopIdx], dateStr);
+    renderRouteChart(res, selectedStopIdx, dateStr, i => selectStop(i, true));
     routeLatency.textContent = fetchMs !== undefined
       ? `API 응답 ${fetchMs}ms · 경유 ${res.stops.length}개 역`
-      : `경유 ${res.stops.length}개 역 · 05~24시 예측`;
+      : `경유 ${res.stops.length}개 역 · 도착 시각 기준 예측`;
   }
 
   function refreshRoute() {
