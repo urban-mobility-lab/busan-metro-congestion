@@ -2,7 +2,7 @@
  * Busan-MetroFlow WebUI
  * - 탭 1: 운영 KPI는 GET /api/v1/ops/status 실데이터, 파이프라인 수동 실행은 시연용 시뮬레이션(실제 구동 없음)
  * - 탭 2: GET /api/v1/predictions/network 사전 예측 결과(배치 추론 저장소)로 역사·경로 혼잡도 표시
- * - 탭 3: POST /api/v1/chat 로컬 LLM(Ollama Gemma) + skills/busan-metro/SKILL.md 질의응답
+ * - 탭 3: POST /api/v1/chat 로컬 LLM(Ollama Gemma) 또는 Gemini API + skills/busan-metro/SKILL.md 질의응답
  */
 (function () {
   'use strict';
@@ -1279,7 +1279,7 @@
   }
 
   /* =========================================================
-     TAB 3: NATURAL LANGUAGE AUI (POST /api/v1/chat · Ollama Gemma + SKILL.md)
+     TAB 3: NATURAL LANGUAGE AUI (POST /api/v1/chat · Ollama Gemma / Gemini + SKILL.md)
      ========================================================= */
   const chatMessages = document.getElementById('chat-messages');
   const chatInput = document.getElementById('chat-input');
@@ -1287,6 +1287,38 @@
   let chatSessionId = null;
   let auiBusy = false;
   let llmModelName = '';
+  const backendSelect = document.getElementById('chat-backend');
+  const externalNote = document.getElementById('chat-external-note');
+  const chatBackends = new Map();
+
+  function currentBackend() {
+    return chatBackends.get(backendSelect.value) || null;
+  }
+  function onBackendChange() {
+    const b = currentBackend();
+    externalNote.hidden = !(b && b.sends_to_external);
+    if (b) {
+      llmModelName = b.model;
+      document.getElementById('chat-model-name').textContent = `${b.model} · ${b.label}`;
+      document.getElementById('llm-card-title').textContent = b.uses_local_gpu ? '로컬 LLM (Ollama)' : `외부 LLM (${b.label})`;
+      document.getElementById('llm-card-model').textContent = b.model;
+    }
+  }
+  async function loadChatBackends() {
+    try {
+      const res = await apiFetch('/chat/backends');
+      chatBackends.clear();
+      res.backends.forEach(b => chatBackends.set(b.id, b));
+      backendSelect.innerHTML = res.backends.map(b =>
+        `<option value="${escapeHtml(b.id)}"${b.available ? '' : ' disabled'}>${escapeHtml(b.label)}${b.available ? '' : ' (설정 안 됨)'}</option>`
+      ).join('');
+      backendSelect.value = res.default;
+      onBackendChange();
+    } catch (err) {
+      /* 백엔드 목록을 못 받으면 서버 기본값으로 질문한다 */
+    }
+  }
+  backendSelect.addEventListener('change', onBackendChange);
 
   function chatTs() {
     const t = fmtKstDateTime(new Date(), true).slice(11);
@@ -1444,7 +1476,8 @@
   function setModelName(name) {
     if (!name) return;
     llmModelName = name;
-    document.getElementById('chat-model-name').textContent = `${name} · Ollama`;
+    const b = currentBackend();
+    document.getElementById('chat-model-name').textContent = `${name} · ${b ? b.label : 'LLM'}`;
     document.getElementById('llm-card-model').textContent = name;
   }
 
@@ -1457,9 +1490,10 @@
 
   const CHAT_ERROR_HINTS = {
     MODEL_UPDATING: '정기 모델 학습 중에는 GPU를 학습에 우선 배정합니다. 학습이 끝난 뒤 다시 질문해 주세요.',
-    LLM_UNAVAILABLE: '로컬 Ollama 서버(gemma)가 실행 중인지 확인해 주세요.',
+    LLM_UNAVAILABLE: '응답 모델 서버에 연결하지 못했습니다. 다른 모델을 고르거나 잠시 후 다시 시도해 주세요.',
+    BACKEND_UNAVAILABLE: '서버에 설정되지 않은 모델입니다. 다른 모델을 골라 주세요.',
     NETWORK_ERROR: 'API 서버(uvicorn)가 실행 중인지 확인해 주세요.',
-    RATE_LIMITED: '시연 서버의 GPU를 여러 사용자가 나눠 쓰고 있어 질문 횟수를 제한합니다.',
+    RATE_LIMITED: '시연 서버의 GPU와 외부 API 사용량을 여러 사용자가 나눠 쓰고 있어 질문 횟수를 제한합니다.',
   };
 
   async function handleUserQuery(query) {
@@ -1484,10 +1518,11 @@
     };
     thinking();
     const timer = setInterval(thinking, 200);
-    setTraceStep(1, 'active', '추론 중', `[${llmModelName || 'Gemma'}] SKILL.md + 현재 KST 달력 + model-info 주입\n질의: ${query}`);
+    setTraceStep(1, 'active', '추론 중', `[${llmModelName || 'LLM'}] SKILL.md + 현재 KST 달력 + model-info 주입\n질의: ${query}`);
 
     try {
-      const res = await apiFetch('/chat', { method: 'POST', body: { message: query, session_id: chatSessionId } });
+      const backend = currentBackend();
+      const res = await apiFetch('/chat', { method: 'POST', body: { message: query, session_id: chatSessionId, backend: backend ? backend.id : undefined } });
       clearInterval(timer);
       chatSessionId = res.session_id;
       setModelName(res.model);
@@ -1525,7 +1560,7 @@
     addChatMessage(
       'bot',
       `안녕하세요. <b>Busan-MetroFlow 자연어 AUI</b>입니다.<br>
-       원하는 <b>역사·날짜·시간대</b>를 자연어로 입력하시면, 로컬 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 이용객 수와 한산한 시간을 안내해 드립니다.`,
+       원하는 <b>역사·날짜·시간대</b>를 자연어로 입력하시면, 선택한 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 이용객 수와 한산한 시간을 안내해 드립니다.`,
       'skills/busan-metro/SKILL.md'
     );
   }
@@ -1578,6 +1613,7 @@
   }
 
   async function bootstrap() {
+    loadChatBackends();
     apiFetch('/ops/status').then(renderOpsStatus).catch(err => {
       appendLog('[SYSTEM]', `운영 상태 조회 실패: ${err.message}`, 'log-warn');
       agentThought.innerHTML = '<b>AI Agent 상태:</b> 운영 상태를 불러오지 못했습니다.';

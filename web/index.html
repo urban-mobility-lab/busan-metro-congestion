@@ -339,9 +339,13 @@
           <div class="chat-top">
             <div>
               <div style="font-size:15px;font-weight:800">Busan-MetroFlow 자연어 AUI</div>
-              <div class="chat-sub">로컬 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 답변합니다</div>
+              <div class="chat-sub">선택한 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 답변합니다</div>
+              <div class="chat-external-note" id="chat-external-note" hidden>Gemini를 고르면 질문과 조회 결과가 Google 서버로 전송됩니다</div>
             </div>
             <div class="chat-top-actions">
+              <select class="backend-select" id="chat-backend" aria-label="응답 모델 선택">
+                <option value="ollama">로컬 Gemma (Ollama)</option>
+              </select>
               <span class="model-chip"><span class="live-dot"></span><span id="chat-model-name">로컬 Gemma (Ollama)</span></span>
               <button type="button" class="btn-ghost-dark" id="btn-new-chat">새 대화</button>
             </div>
@@ -372,7 +376,7 @@
               <span>skills/busan-metro/SKILL.md</span>
             </div>
             <div class="llm-cards">
-              <div class="llm-mini active"><b>로컬 LLM (Ollama)</b><span id="llm-card-model">Gemma</span></div>
+              <div class="llm-mini active"><b id="llm-card-title">로컬 LLM (Ollama)</b><span id="llm-card-model">Gemma</span></div>
               <div class="llm-mini active"><b>허용 도구</b>읽기 전용 6종</div>
             </div>
           </div>

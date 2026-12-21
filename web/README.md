@@ -47,7 +47,9 @@ uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
 
 ### 3. 자연어 AUI
 
-- 질문은 `POST /api/v1/chat`으로 보내며, 서버가 `skills/busan-metro/SKILL.md`와 현재 KST 달력·`model-info`를 주입해 로컬 Ollama 모델을 호출합니다.
+- 질문은 `POST /api/v1/chat`으로 보내며, 서버가 `skills/busan-metro/SKILL.md`와 현재 KST 달력·`model-info`를 주입해 선택한 모델(로컬 Ollama 또는 Gemini)을 호출합니다.
+- 채팅 상단에서 모델을 고릅니다. 목록은 `GET /api/v1/chat/backends`로 받으며, 서버에 설정되지 않은 모델은 고를 수 없습니다. Gemini를 고르면 질문과 조회 결과가 Google 서버로 전송된다는 안내를 보여 줍니다.
+- 모델 정기 갱신 중에는 로컬 Gemma만 `503 MODEL_UPDATING`으로 쉬고, Gemini는 계속 답합니다.
 - 오른쪽 트레이스는 응답의 `tool_calls`(실제로 실행된 읽기 전용 도구 호출)를 그대로 표시합니다.
 - [새 대화]는 `DELETE /api/v1/chat/{session_id}`로 서버 세션 이력을 지웁니다.
 - 예시 질문은 Skill 검증 시나리오(`skills/busan-metro/references/scenarios.md`)에서 골랐습니다. 경로·출발 시각 추천처럼 Skill 도구 범위 밖의 질문은 대시보드에서 확인합니다.
@@ -82,6 +84,11 @@ uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
 | `AUI_RATE_LIMIT_EXEMPT` | (없음) | 제한에서 제외할 IP/CIDR(쉼표 구분). 발표용 기기 지정에 사용 |
 | `BUSAN_METRO_MCP_TOKEN` | (없음) | 설정하면 원격 MCP `/mcp`를 엽니다(Bearer 토큰 필수, `docs/API_SPEC.md` 6장). 비어 있으면 열지 않음 |
 | `BUSAN_METRO_MCP_RATE_LIMIT_PER_MINUTE` | `60` | `/mcp` 클라이언트 IP별 분당 요청 수. `0`이면 제한 없음 |
+| `AUI_LLM_BACKEND` | `ollama` | 질문에 모델을 지정하지 않았을 때 쓸 백엔드(`ollama`, `gemini`) |
+| `GEMINI_API_KEY` | (없음) | 설정하면 자연어 AUI에서 Gemini를 고를 수 있습니다. `.env`에 둘 수 있으며 커밋하지 않습니다 |
+| `AUI_GEMINI_MODEL` | `gemini-3.8-flash` | Gemini 모델명 |
+| `AUI_GEMINI_RATE_LIMIT_PER_MINUTE` | `10` | Gemini 서버 전체 분당 질문 수. `0`이면 제한 없음 |
+| `AUI_GEMINI_DAILY_LIMIT` | `200` | Gemini 서버 전체 하루(24시간) 질문 수. `0`이면 제한 없음 |
 
 초과 시 `429 RATE_LIMITED`와 `Retry-After` 헤더를 돌려주며, 화면은 남은 시간을 안내합니다. 조회 API(대시보드)는 제한하지 않습니다.
 
