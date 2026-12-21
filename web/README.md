@@ -37,7 +37,8 @@ uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
 ### 2. Web 대시보드
 
 - 날짜를 고를 때마다 `GET /api/v1/predictions/network?date=`로 그날 전 역 24시간 예측을 한 번에 받아 캐시합니다.
-- 날짜 목록은 `GET /api/v1/calendar`와 `model-info`의 예측 가능 기간으로 만들며, 오늘(KST)부터 14일과 그 이후 가까운 공휴일 2일을 보여 줍니다.
+- 날짜는 월 단위 달력에서 `model-info`의 예측 가능 기간(`available_from`~`available_to`) 중 오늘(KST) 이후 아무 날이나 고릅니다. 요일·공휴일은 `GET /api/v1/calendar`를 최대 기간(92일) 단위로 나눠 받으며, 가장 가까운 날·다음 주말·다음 공휴일로 바로 이동할 수 있습니다.
+- 응답의 `far_date_notice`가 `true`인 날짜(예측 생성일로부터 `BUSAN_METRO_FAR_DATE_NOTICE_DAYS`일 이상 뒤)는 "전년 실적 기반 · N일 뒤 예측" 배지로 정확도가 낮을 수 있음을 알립니다.
 - 혼잡 등급(여유·보통·주의·혼잡)은 저장소 전체 운행 시간대(05~24시) 예측값의 p50·p78·p92 분위수로 나눈 **상대 등급**입니다. 혼잡률(%)이 아닙니다.
 - 회색 막대 "평시 기준"은 활성 모델의 학습 기간 (역 × 요일 유형 × 시간대) 평균입니다.
 - 10분 단위 값은 시간대 예측값(h시~h+1시 합계)을 구간 중앙 h:30에 두고 단조 3차 보간(PCHIP)한 **그 시각 무렵의 시간당 환산 인원**입니다. 매시 30분 값은 그 시간대 예측값과 같고, 10분 동안의 인원이 아닙니다. 서버 `GET /api/v1/predictions/minutely`와 같은 규칙입니다.
@@ -46,7 +47,9 @@ uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
 
 ### 3. 자연어 AUI
 
-- 질문은 `POST /api/v1/chat`으로 보내며, 서버가 `skills/busan-metro/SKILL.md`와 현재 KST 달력·`model-info`를 주입해 로컬 Ollama 모델을 호출합니다.
+- 질문은 `POST /api/v1/chat`으로 보내며, 서버가 `skills/busan-metro/SKILL.md`와 현재 KST 달력·`model-info`를 주입해 선택한 모델(로컬 Ollama 또는 Gemini)을 호출합니다.
+- 채팅 상단에서 모델을 고릅니다. 목록은 `GET /api/v1/chat/backends`로 받으며, 서버에 설정되지 않은 모델은 고를 수 없습니다. Gemini를 고르면 질문과 조회 결과가 Google 서버로 전송된다는 안내를 보여 줍니다.
+- 모델 정기 갱신 중에는 로컬 Gemma만 `503 MODEL_UPDATING`으로 쉬고, Gemini는 계속 답합니다.
 - 오른쪽 트레이스는 응답의 `tool_calls`(실제로 실행된 읽기 전용 도구 호출)를 그대로 표시합니다.
 - [새 대화]는 `DELETE /api/v1/chat/{session_id}`로 서버 세션 이력을 지웁니다.
 - 예시 질문은 Skill 검증 시나리오(`skills/busan-metro/references/scenarios.md`)에서 골랐습니다. 경로·출발 시각 추천처럼 Skill 도구 범위 밖의 질문은 대시보드에서 확인합니다.
@@ -81,6 +84,11 @@ uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
 | `AUI_RATE_LIMIT_EXEMPT` | (없음) | 제한에서 제외할 IP/CIDR(쉼표 구분). 발표용 기기 지정에 사용 |
 | `BUSAN_METRO_MCP_TOKEN` | (없음) | 설정하면 원격 MCP `/mcp`를 엽니다(Bearer 토큰 필수, `docs/API_SPEC.md` 6장). 비어 있으면 열지 않음 |
 | `BUSAN_METRO_MCP_RATE_LIMIT_PER_MINUTE` | `60` | `/mcp` 클라이언트 IP별 분당 요청 수. `0`이면 제한 없음 |
+| `AUI_LLM_BACKEND` | `ollama` | 질문에 모델을 지정하지 않았을 때 쓸 백엔드(`ollama`, `gemini`) |
+| `GEMINI_API_KEY` | (없음) | 설정하면 자연어 AUI에서 Gemini를 고를 수 있습니다. `.env`에 둘 수 있으며 커밋하지 않습니다 |
+| `AUI_GEMINI_MODEL` | `gemini-3.8-flash` | Gemini 모델명 |
+| `AUI_GEMINI_RATE_LIMIT_PER_MINUTE` | `10` | Gemini 서버 전체 분당 질문 수. `0`이면 제한 없음 |
+| `AUI_GEMINI_DAILY_LIMIT` | `200` | Gemini 서버 전체 하루(24시간) 질문 수. `0`이면 제한 없음 |
 
 초과 시 `429 RATE_LIMITED`와 `Retry-After` 헤더를 돌려주며, 화면은 남은 시간을 안내합니다. 조회 API(대시보드)는 제한하지 않습니다.
 

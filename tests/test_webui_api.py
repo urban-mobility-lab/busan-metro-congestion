@@ -452,6 +452,7 @@ def test_webui_served_under_ui_with_root_redirect(tmp_path: Path) -> None:
     page = client.get("/ui/")
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]
+    assert "실제 구동 X" not in page.text
     for asset in re.findall(r'(?:src|href)="\./([^"]+)"', page.text):
         assert client.get(f"/ui/{asset}").status_code == 200, asset
 
@@ -482,6 +483,35 @@ def test_webui_api_calls_match_registered_routes(tmp_path: Path) -> None:
         if full.endswith("/"):
             full += "{session_id}"
         assert (method or "GET", full) in routes, (method or "GET", full)
+
+
+def test_webui_calendar_chunks_fit_server_span_limit(tmp_path: Path) -> None:
+    """WebUI가 예측 가능 기간 전체 달력을 나눠 받는 단위가 `/calendar` 최대 기간 안이어야 한다."""
+    script = (DEFAULT_WEB_DIR / "assets" / "app.js").read_text(encoding="utf-8")
+    match = re.search(r"const CALENDAR_CHUNK_DAYS = (\d+);", script)
+    assert match, "app.js에서 CALENDAR_CHUNK_DAYS를 찾지 못했습니다"
+    chunk = int(match.group(1))
+    start = dt.date(2026, 12, 1)
+    response = _client(tmp_path).get(
+        "/api/v1/calendar",
+        params={
+            "date_from": start.isoformat(),
+            "date_to": (start + dt.timedelta(days=chunk - 1)).isoformat(),
+        },
+    )
+    assert response.status_code == 200
+    assert len(response.json()) == chunk
+
+
+def test_webui_far_date_badge_reads_network_fields(tmp_path: Path) -> None:
+    """먼 날짜 배지가 읽는 필드가 `/predictions/network` 응답에 있어야 한다."""
+    script = (DEFAULT_WEB_DIR / "assets" / "app.js").read_text(encoding="utf-8")
+    fields = set(re.findall(r"net\.day\.(\w+)", script))
+    assert {"far_date_notice", "lead_days"} <= fields
+    body = (
+        _client(tmp_path).get("/api/v1/predictions/network", params={"date": WEEKDAY})
+    ).json()
+    assert fields <= set(body)
 
 
 # ---------------------------------------------------------------------------

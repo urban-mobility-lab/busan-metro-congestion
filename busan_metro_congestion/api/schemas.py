@@ -124,6 +124,10 @@ class ChatRequest(BaseModel):
         max_length=128,
         description="멀티턴 대화를 이어가기 위한 세션 ID. 생략 시 서버가 새로 발급",
     )
+    backend: Literal["ollama", "gemini"] | None = Field(
+        default=None,
+        description="응답 생성 백엔드. 생략 시 서버 기본값(`AUI_LLM_BACKEND`)",
+    )
 
     @field_validator("message")
     @classmethod
@@ -145,11 +149,28 @@ class ChatToolTrace(BaseModel):
 class ChatResponse(BaseModel):
     session_id: str = Field(description="세션 ID (후속 질문 시 동일 값 전달)")
     answer: str = Field(description="한국어 자연어 답변")
-    model: str = Field(description="응답 생성에 사용된 로컬 LLM 모델명")
+    model: str = Field(description="응답 생성에 사용된 LLM 모델명")
+    backend: str = Field(description="응답 생성에 사용된 백엔드 (`ollama`, `gemini`)")
     elapsed_ms: int = Field(ge=0, description="질의응답 총 소요 시간 (밀리초)")
     tool_calls: list[ChatToolTrace] = Field(
         default_factory=list, description="이번 턴에 실행된 읽기 전용 도구 호출 기록"
     )
+
+
+class ChatBackendInfo(BaseModel):
+    id: str = Field(description="백엔드 ID (`ChatRequest.backend` 값)")
+    label: str = Field(description="화면 표시 이름")
+    model: str = Field(description="사용 모델명")
+    available: bool = Field(description="지금 선택할 수 있는지 (키 미설정이면 false)")
+    uses_local_gpu: bool = Field(
+        description="로컬 GPU 사용 여부 (true면 모델 갱신 중 503 MODEL_UPDATING)"
+    )
+    sends_to_external: bool = Field(description="질문이 외부 서비스로 전송되는지")
+
+
+class ChatBackendsResponse(BaseModel):
+    default: str = Field(description="`backend`를 생략했을 때 쓰는 백엔드 ID")
+    backends: list[ChatBackendInfo]
 
 
 class SessionClearResponse(BaseModel):

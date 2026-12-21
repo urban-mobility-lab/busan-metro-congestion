@@ -24,8 +24,12 @@ from fastapi.staticfiles import StaticFiles
 
 from busan_metro_congestion.api.aui import (
     DEFAULT_SKILL_PATH,
+    GEMINI_BACKEND_ID,
+    OLLAMA_BACKEND_ID,
     AuiChatService,
+    ChatBackend,
     ChatCompletionClient,
+    ollama_backend,
 )
 from busan_metro_congestion.api.baseline import BaselineProfileStore
 from busan_metro_congestion.api.calendar import (
@@ -34,6 +38,12 @@ from busan_metro_congestion.api.calendar import (
     validate_calendar_span,
 )
 from busan_metro_congestion.api.errors import ApiError, register_error_handlers
+from busan_metro_congestion.api.llm_gemini import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_MODEL_ENV,
+    GeminiChatClient,
+    load_gemini_api_key,
+)
 from busan_metro_congestion.api.mcp_server import (
     build_http_transport,
     build_mcp_server,
@@ -54,6 +64,7 @@ from busan_metro_congestion.api.rate_limit import (
 )
 from busan_metro_congestion.api.schemas import (
     CalendarDay,
+    ChatBackendsResponse,
     ChatRequest,
     ChatResponse,
     ErrorResponse,
@@ -86,6 +97,38 @@ WEBUI_MOUNT_PATH = "/ui"
 MCP_HTTP_PATH = "/mcp"
 DEFAULT_CORS_ORIGINS = ("https://urban-mobility-lab.github.io",)
 DEFAULT_CHAT_RATE_LIMIT_PER_MINUTE = 6
+DEFAULT_GEMINI_DAILY_LIMIT = 200
+DEFAULT_GEMINI_RATE_LIMIT_PER_MINUTE = 10
+CHAT_BACKEND_ENV = "AUI_LLM_BACKEND"
+
+
+def _int_from_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name}는 정수여야 합니다. 받은 값: {raw!r}") from exc
+
+
+def _gemini_backend(
+    client: ChatCompletionClient | None, *, daily_limit: int, per_minute: int
+) -> ChatBackend:
+    return ChatBackend(
+        id=GEMINI_BACKEND_ID,
+        label="Gemini",
+        model=client.model_name
+        if client is not None
+        else (os.getenv(GEMINI_MODEL_ENV) or DEFAULT_GEMINI_MODEL),
+        client=client,
+        uses_local_gpu=False,
+        sends_to_external=True,
+        quotas=(
+            SlidingWindowRateLimiter(limit=per_minute, window_seconds=60.0),
+            SlidingWindowRateLimiter(limit=daily_limit, window_seconds=86400.0),
+        ),
+    )
 
 
 def _cors_origins_from_env() -> list[str]:
@@ -134,6 +177,10 @@ def create_app(
     far_date_notice_days: int | None = None,
     mcp_token: str | None = None,
     mcp_rate_limit_per_minute: int | None = None,
+    gemini_backend: ChatCompletionClient | None = None,
+    default_chat_backend: str | None = None,
+    gemini_daily_limit: int | None = None,
+    gemini_rate_limit_per_minute: int | None = None,
 ) -> FastAPI:
     stations = StationRepository(station_master_path)
     store = PredictionStore(predictions_path)
@@ -169,10 +216,32 @@ def create_app(
     allowed_origins = (
         list(cors_origins) if cors_origins is not None else _cors_origins_from_env()
     )
+    if gemini_backend is None:
+        gemini_key = load_gemini_api_key()
+        gemini_backend = GeminiChatClient(api_key=gemini_key) if gemini_key else None
     aui_service = AuiChatService(
         stations=stations,
         store=store,
-        llm_client=chat_backend,
+        backends=[
+            ollama_backend(chat_backend),
+            _gemini_backend(
+                gemini_backend,
+                daily_limit=gemini_daily_limit
+                if gemini_daily_limit is not None
+                else _int_from_env(
+                    "AUI_GEMINI_DAILY_LIMIT", DEFAULT_GEMINI_DAILY_LIMIT
+                ),
+                per_minute=gemini_rate_limit_per_minute
+                if gemini_rate_limit_per_minute is not None
+                else _int_from_env(
+                    "AUI_GEMINI_RATE_LIMIT_PER_MINUTE",
+                    DEFAULT_GEMINI_RATE_LIMIT_PER_MINUTE,
+                ),
+            ),
+        ],
+        default_backend=default_chat_backend
+        or os.getenv(CHAT_BACKEND_ENV, "").strip()
+        or OLLAMA_BACKEND_ID,
         tool_executor=tool_registry,
         skill_path=skill_path,
         gpu_lock_path=gpu_lock_path,
@@ -213,7 +282,8 @@ def create_app(
         version="1",
         description=(
             "배치 추론이 사전 적재한 예측 결과에서 역·날짜·시간대별 예측 승객 수를 "
-            "조회하고, 로컬 LLM(Ollama) 기반 자연어 질의응답을 제공합니다. 시간은 KST입니다."
+            "조회하고, 로컬 LLM(Ollama) 또는 Gemini API 기반 자연어 질의응답을 "
+            "제공합니다. 시간은 KST입니다."
         ),
     )
     register_error_handlers(app)
@@ -354,6 +424,14 @@ def create_app(
         return aui_service.ask(
             message=request.message,
             session_id=request.session_id,
+            backend=request.backend,
+        )
+
+    @router.get("/chat/backends", response_model=ChatBackendsResponse)
+    def chat_backends() -> ChatBackendsResponse:
+        return ChatBackendsResponse(
+            default=aui_service.default_backend,
+            backends=aui_service.backend_infos(),
         )
 
     @router.delete(

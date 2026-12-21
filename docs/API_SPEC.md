@@ -17,6 +17,7 @@
 | 대화형 문서 | `GET /docs` (Swagger UI), `GET /openapi.json` |
 | 인증 | `/api/v1`은 없음 (조회 전용 공개 API). 원격 MCP `/mcp`만 Bearer 토큰 필수 (6장) |
 | 지원 메서드 | 조회 엔드포인트 `GET` 전용, 자연어 질의응답 `POST /api/v1/chat`, 세션 초기화 `DELETE /api/v1/chat/{session_id}` |
+| 자연어 응답 모델 | 로컬 Ollama(기본) 또는 Gemini API. 질문마다 `backend`로 선택 (4.8절) |
 | WebUI | `GET /`는 `/ui/`로 이동, `/ui/`에서 `web/` 정적 파일 제공 (`web/README.md`) |
 | CORS | `BUSAN_METRO_CORS_ORIGINS`(기본 `https://urban-mobility-lab.github.io`) 출처의 `GET`·`POST`·`DELETE` 허용 (GitHub Pages 배포 화면용) |
 | 문자 인코딩 | `application/json; charset=utf-8` |
@@ -27,7 +28,8 @@
 | 파일 | 역할 |
 | --- | --- |
 | `api/app.py` | `create_app()` 앱 팩토리, `/api/v1` 라우트 정의, WebUI(`/ui`) 정적 제공 |
-| `api/aui.py` | `skills/busan-metro/SKILL.md` 기반 자연어 AUI 서비스 (Ollama Stateless `/api/chat`, 세션 격리, 도구 실행부 `ToolExecutor` 주입) |
+| `api/aui.py` | `skills/busan-metro/SKILL.md` 기반 자연어 AUI 서비스 (Ollama Stateless `/api/chat`, 세션 격리, 도구 실행부 `ToolExecutor` 주입, 질문별 백엔드 선택) |
+| `api/llm_gemini.py` | Gemini API(`generateContent` REST) 백엔드. Ollama 형식 대화·도구 ↔ Gemini 형식 변환, `GEMINI_API_KEY` 로더 |
 | `api/tools.py` | AUI·MCP 공용 읽기 전용 조회 도구 레지스트리 (도구 이름·JSON Schema·실행 함수, 허용 목록) |
 | `api/prompting.py` | AUI·MCP 공용 런타임 프롬프트 (현재 KST 시각, 가까운 날짜 달력표, `model-info`, 도구 규칙) |
 | `api/mcp_server.py` | 같은 도구 레지스트리를 MCP로 노출하는 서버 (stdio `busan-metro-mcp`, `/mcp` Streamable HTTP, 6장) |
@@ -129,8 +131,10 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | 422 | `INVALID_DATE_RANGE` | `/calendar`의 `date_to`가 `date_from`보다 앞서거나 기간이 92일 초과 |
 | 503 | `PREDICTION_NOT_READY` | 저장소 파일 부재·빈 저장소·스키마 계약 위반, 처리 중 예기치 못한 오류 |
 | 429 | `RATE_LIMITED` | `POST /chat` 클라이언트 IP별 분당 허용 횟수(`AUI_RATE_LIMIT_PER_MINUTE`, 기본 6) 초과. `Retry-After` 헤더 포함, `AUI_RATE_LIMIT_EXEMPT` IP/CIDR은 제외 |
-| 503 | `MODEL_UPDATING` | GPU 모델 정기 학습 락(`.gpu.lock`) 활성화 중 자연어 질의 수신 |
-| 503 | `LLM_UNAVAILABLE` | 로컬 Ollama 추론 서버 연결 실패·타임아웃·5xx 오류 |
+| 429 | `RATE_LIMITED` | `POST /chat`의 Gemini 백엔드 전체 호출 상한(`AUI_GEMINI_RATE_LIMIT_PER_MINUTE`, `AUI_GEMINI_DAILY_LIMIT`) 초과. `Retry-After` 헤더 포함 |
+| 422 | `BACKEND_UNAVAILABLE` | `POST /chat`의 `backend`가 서버에 설정되지 않음 (예: `GEMINI_API_KEY` 없음) |
+| 503 | `MODEL_UPDATING` | GPU 모델 정기 학습 락(`.gpu.lock`) 활성화 중 로컬 GPU 백엔드(Ollama) 자연어 질의 수신 |
+| 503 | `LLM_UNAVAILABLE` | Ollama 또는 Gemini API 연결 실패·타임아웃·5xx 오류, Gemini 요청 거절 |
 
 검증 순서는 `파라미터 형식 → hour/line_num 범위 → 역 존재 → 저장소 준비 → 날짜 범위`입니다.
 
@@ -147,7 +151,8 @@ API는 배치 추론 산출물 스키마 계약 `PREDICTION_SCHEMA`(9컬럼)를 
 | GET | `/api/v1/predictions/network` | 운행일 하루 전 역 시간대별 예측 + 평시 기준 + 혼잡 등급 경계 (WebUI) |
 | GET | `/api/v1/calendar` | 운행일 요일 유형·공휴일 (WebUI 날짜 선택) |
 | GET | `/api/v1/ops/status` | 활성 모델 지표·최근 운영 실행 요약 (WebUI 운영 콘솔) |
-| POST | `/api/v1/chat` | 자연어 질의응답 (로컬 LLM + 읽기 전용 예측 도구) |
+| POST | `/api/v1/chat` | 자연어 질의응답 (로컬 LLM 또는 Gemini + 읽기 전용 예측 도구) |
+| GET | `/api/v1/chat/backends` | 선택할 수 있는 자연어 응답 백엔드와 기본값 |
 | DELETE | `/api/v1/chat/{session_id}` | 자연어 대화 세션 이력 초기화 |
 | POST·GET·DELETE | `/mcp` | MCP Streamable HTTP (`BUSAN_METRO_MCP_TOKEN` 설정 시에만 열림, 6장) |
 
@@ -436,7 +441,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 
 ### 4.8 `POST /api/v1/chat`
 
-`skills/busan-metro/SKILL.md` 규칙과 `api/tools.py` 레지스트리의 읽기 전용 도구를 연결해 로컬 LLM(Ollama) 기반 자연어 질의응답을 수행합니다.
+`skills/busan-metro/SKILL.md` 규칙과 `api/tools.py` 레지스트리의 읽기 전용 도구를 연결해 로컬 LLM(Ollama) 또는 Gemini API 기반 자연어 질의응답을 수행합니다. 도구는 두 백엔드 모두 서버 프로세스 안에서 실행합니다.
 
 | 도구 | 대응 REST | 용도 |
 | --- | --- | --- |
@@ -451,14 +456,27 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 - `get_predictions` 도구 응답에는 다항 합산 오차 방지를 위한 결정론적 `summary`(`selected_sum_rounded`, `daily_sum_05_24_rounded`, `quiet_top3_06_21`, `peak_hour_05_24`)가 포함됩니다.
 - '8시 10분'처럼 1시간보다 짧은 단위 질문은 `get_predictions_by_minute`를 쓰고, 값을 'HH:MM 무렵 시간당 약 N명(시간대 예측을 보간한 값)'으로 말하도록 프롬프트에서 지시합니다.
 - 예측 응답의 `far_date_notice`가 `true`면 답변에 정확도 안내를 한 줄 덧붙이도록 프롬프트에서 지시합니다.
-- 허용 목록 외 도구 호출은 `403 TOOL_NOT_ALLOWED`로 차단하며, GPU 학습 락(`.gpu.lock`) 활성화 중에는 LLM을 호출하지 않고 `503 MODEL_UPDATING`을 반환합니다.
+- 허용 목록 외 도구 호출은 `403 TOOL_NOT_ALLOWED`로 차단하며, GPU 학습 락(`.gpu.lock`) 활성화 중에는 Ollama를 호출하지 않고 `503 MODEL_UPDATING`을 반환합니다. Gemini 백엔드는 로컬 GPU를 쓰지 않으므로 갱신 중에도 응답합니다.
+
+**백엔드 선택**
+
+| `backend` | 모델 | 설정 | 비고 |
+| --- | --- | --- | --- |
+| `ollama` | `AUI_OLLAMA_MODEL` (기본 `gemma4:12b`) | `OLLAMA_BASE_URL` | 로컬 GPU, 질문이 외부로 나가지 않음 |
+| `gemini` | `AUI_GEMINI_MODEL` (기본 `gemini-3.8-flash`) | `GEMINI_API_KEY` (환경 변수 또는 `.env`) | 질문·도구 결과가 Google로 전송됨 |
+
+- 요청에서 `backend`를 생략하면 `AUI_LLM_BACKEND`(기본 `ollama`)를 씁니다. 기본값으로 지정한 백엔드를 쓸 수 없으면(예: `gemini`인데 키 없음) 서버 시작이 실패합니다.
+- Gemini는 `generateContent` REST API를 `requests`로 직접 호출하고(새 의존성 없음), 함수 호출 다음 요청에 모델 응답 부분(`thoughtSignature` 포함)을 그대로 돌려보냅니다. 일시 오류(429·5xx·연결 실패)는 1회 재시도합니다. 키는 요청 헤더로만 보내며 응답·로그에 남기지 않습니다.
+- Gemini 호출 상한은 서버 전체 합산이며 질문 1회를 1회로 셉니다: 분당 `AUI_GEMINI_RATE_LIMIT_PER_MINUTE`(기본 10), 하루(24시간 이동 구간) `AUI_GEMINI_DAILY_LIMIT`(기본 200). `0`이면 제한하지 않습니다. 클라이언트 IP별 제한(`AUI_RATE_LIMIT_PER_MINUTE`)도 함께 적용합니다.
+- 비용과 데이터 사용 조건은 키를 만든 Google 프로젝트의 등급·결제 설정을 따릅니다. 무료 등급에서는 입력이 Google 제품 개선에 쓰일 수 있으므로, 결제(Google Developer 크레딧 포함)가 연결된 유료 등급 프로젝트의 키를 씁니다.
 
 **Request Body** — `ChatRequest`
 
 ```json
 {
   "message": "내일 서면역 1호선 출근 시간 이용객 알려 줘",
-  "session_id": "optional-session-id"
+  "session_id": "optional-session-id",
+  "backend": "ollama"
 }
 ```
 
@@ -469,6 +487,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
   "session_id": "7f3c9f...",
   "answer": "내일(12/1 화) 서면역 1호선 출근 시간(07~09시) 예측은 약 7,201명입니다...",
   "model": "gemma4:12b",
+  "backend": "ollama",
   "elapsed_ms": 5420,
   "tool_calls": [
     {"tool": "search_stations", "arguments": {"query": "서면역", "line_num": 1}, "status_code": 200},
@@ -477,7 +496,21 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 }
 ```
 
-**오류**: `422 INVALID_REQUEST` (빈 질문/형식 오류), `429 RATE_LIMITED` (IP별 분당 횟수 초과, LLM 미호출), `503 MODEL_UPDATING` (정기 학습 중), `503 LLM_UNAVAILABLE` (Ollama 연결 실패·타임아웃)
+**오류**: `422 INVALID_REQUEST` (빈 질문/형식 오류, 알 수 없는 `backend`), `422 BACKEND_UNAVAILABLE` (설정되지 않은 백엔드), `429 RATE_LIMITED` (IP별 분당 횟수 또는 Gemini 호출 상한 초과, LLM 미호출), `503 MODEL_UPDATING` (정기 학습 중 Ollama 선택), `503 LLM_UNAVAILABLE` (Ollama·Gemini 연결 실패·타임아웃·거절)
+
+### 4.8.1 `GET /api/v1/chat/backends`
+
+WebUI 모델 선택 목록용입니다. 설정되지 않은 백엔드도 `available: false`로 포함합니다.
+
+```json
+{
+  "default": "ollama",
+  "backends": [
+    {"id": "ollama", "label": "로컬 Gemma (Ollama)", "model": "gemma4:12b", "available": true, "uses_local_gpu": true, "sends_to_external": false},
+    {"id": "gemini", "label": "Gemini", "model": "gemini-3.8-flash", "available": true, "uses_local_gpu": false, "sends_to_external": true}
+  ]
+}
+```
 
 ### 4.9 `DELETE /api/v1/chat/{session_id}`
 
@@ -508,6 +541,7 @@ GET /api/v1/predictions?station_id=119&date=2026-12-01&hour=8&hour=24
 | 장기 예측 대응 (`tests/test_aui_long_horizon.py`) | `get_calendar`와 `/calendar` 일치, 달력 마스터 밖 날짜, 92일·역순 범위 거부, 저장소 미준비 시 기간 정보 `null`, `lead_days`·`far_date_notice` 경계(세 엔드포인트 공통), 기준 일수 환경 변수 검증 |
 | 분 단위 보간 (`tests/test_minute_predictions.py`) | WebUI `evalPchipAtMins` 실행값과 일치(자정 넘김 포함), 매시 30분 = 시간대 예측값, 단조 범위, 24:00 익일 처리, `peak_slot`·한산 3개, 시각·간격 오류(`INVALID_TIME`), 도구 응답 = REST 응답, 채팅 경유 호출과 시간당 환산 규칙 |
 | MCP 서버 (`tests/test_mcp_server.py`) | SDK in-memory 세션: `tools/list` 이름·설명·스키마 = 레지스트리, 도구 6종 `tools/call` 결과 = `ToolRegistry.execute` 본문, `DATE_OUT_OF_RANGE`·`STATION_NOT_FOUND`·`INVALID_TIME`·`INVALID_REQUEST`·`TOOL_NOT_ALLOWED`·`PREDICTION_NOT_READY`가 `isError` 결과, 프롬프트에 SKILL 본문·주입 시각·예측 가능 기간, 리소스 = 도구 본문. HTTP: 토큰 없음·틀림·형식 오류 `401`, 요청 제한 `429`, 토큰 미설정 시 `/mcp` 없음, `.gpu.lock` 중에도 응답(채팅은 `503`). stdio 콘솔 진입점 실행 |
+| Gemini 백엔드 (`tests/test_aui_gemini.py`) | 외부 호출 없이 `requests.post` 대체: 요청 변환(시스템 지시, 도구 선언, 연속 도구 결과 한 턴 묶기, `thoughtSignature` 보존), 응답 변환(함수 호출·텍스트·사고 부분 제외·차단), 키는 헤더로만·오류에 미노출, 429·5xx·연결 실패·JSON 오류 1회 재시도, `.env` 키 로더. 질문별 백엔드 선택, `.gpu.lock` 중 Gemini만 응답, 미설정 `BACKEND_UNAVAILABLE`, 기본값 검증, 하루 상한 `429`, Gemini 도구 루프 |
 | 도구 레지스트리 (`tests/test_aui_tools.py`) | 중복 이름 거부, 미허용 도구 `403 TOOL_NOT_ALLOWED`, 핸들러 오류의 구조화, 스키마 정합성, 주입한 `ToolExecutor` 경유 실행 |
 | WebUI 연동 | 노선망 예측 24시간 정합성, 운행 외 시간대가 등급 경계에 무영향, 요일 유형별 기준값·활성 포인터·손상 프로파일 `null`, 공휴일 판정, 달력 기간 검증, 운영 산출물 유무·손상, `/ui` 정적 제공과 `app.js` 호출 경로-라우트 일치 |
 

@@ -17,7 +17,7 @@ busan-metro-congestion/
 │   └── pull_request_template.md   # GitHub PR 체크리스트 템플릿
 │
 ├── .dockerignore                  # Docker 이미지 빌드 제외 대상 정의
-├── .env.template                  # 공공데이터포털 API 키 환경변수 템플릿
+├── .env.template                  # 공공데이터포털·Gemini API 키 환경변수 템플릿
 ├── .gitattributes                 # 줄바꿈(LF) 통일 및 데이터·바이너리 파일 보존 규칙
 ├── .gitignore                     # 대용량 데이터, 모델 가중치, 캐시 격리 및 추적 규칙
 ├── AGENTS.md                      # AI 에이전트 및 기여자 코딩 표준 가이드
@@ -56,10 +56,11 @@ busan-metro-congestion/
 │   ├── api/                       # 사전 추론 예측 결과 조회 및 자연어 AUI REST API (FastAPI, /api/v1)
 │   │   ├── __init__.py
 │   │   ├── app.py                 # create_app() 앱 팩토리, 라우트 정의 및 WebUI(/ui) 정적 제공
-│   │   ├── aui.py                 # Skill 기반 자연어 질의응답(Ollama Stateless + 세션 격리, 도구 실행부 교체 가능)
+│   │   ├── aui.py                 # Skill 기반 자연어 질의응답(Ollama·Gemini 질문별 선택, Stateless + 세션 격리, 도구 실행부 교체 가능)
 │   │   ├── tools.py               # AUI·MCP 공용 읽기 전용 조회 도구 레지스트리(이름·JSON Schema·실행 함수)
 │   │   ├── prompting.py           # AUI·MCP 공용 런타임 프롬프트(현재 시각·달력표·model-info·도구 규칙)
 │   │   ├── mcp_server.py          # 조회 도구 MCP 서버(stdio 콘솔 스크립트 busan-metro-mcp, /mcp Streamable HTTP 토큰 인증)
+│   │   ├── llm_gemini.py          # 자연어 AUI Gemini API 백엔드(REST generateContent, GEMINI_API_KEY 로더)
 │   │   ├── interpolation.py       # 시간대 예측의 분 단위 보간(구간 중앙 기준 PCHIP, WebUI와 같은 규칙)
 │   │   ├── predictions.py         # predictions.parquet 로드·스키마 검증·조회·혼잡 등급 경계 (mtime 기반 재로드)
 │   │   ├── network.py             # 운행일 하루 전 역 시간대 예측 일괄 조회 (WebUI 대시보드)

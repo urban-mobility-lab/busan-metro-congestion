@@ -2,7 +2,7 @@
  * Busan-MetroFlow WebUI
  * - 탭 1: 운영 KPI는 GET /api/v1/ops/status 실데이터, 파이프라인 수동 실행은 시연용 시뮬레이션(실제 구동 없음)
  * - 탭 2: GET /api/v1/predictions/network 사전 예측 결과(배치 추론 저장소)로 역사·경로 혼잡도 표시
- * - 탭 3: POST /api/v1/chat 로컬 LLM(Ollama Gemma) + skills/busan-metro/SKILL.md 질의응답
+ * - 탭 3: POST /api/v1/chat 로컬 LLM(Ollama Gemma) 또는 Gemini API + skills/busan-metro/SKILL.md 질의응답
  */
 (function () {
   'use strict';
@@ -94,6 +94,7 @@
     stationById: new Map(),
     modelInfo: null,
     dates: [],
+    dateByStr: new Map(),
     thresholds: null,
     network: new Map(),
   };
@@ -144,7 +145,13 @@
     return row ? row.base : null;
   }
   function getDateInfo(dateStr) {
-    return state.dates.find(d => d.date === dateStr) || null;
+    return state.dateByStr.get(dateStr) || null;
+  }
+  // 서버 far_date_notice(BUSAN_METRO_FAR_DATE_NOTICE_DAYS 기준)가 true인 날짜의 정확도 안내 배지
+  function farDateBadge(dateStr) {
+    const net = loadedNetwork.get(dateStr);
+    if (!net || !net.day.far_date_notice) return '';
+    return `<span class="badge amber" style="margin-left:6px" title="예측 생성일로부터 ${net.day.lead_days}일 뒤의 예측이라 가까운 날짜보다 정확도가 낮을 수 있습니다">전년 실적 기반 · ${net.day.lead_days}일 뒤 예측</span>`;
   }
 
   // Fritsch-Carlson 단조 3차 Hermite(PCHIP) 보간 (서버 api/interpolation.py와 같은 규칙)
@@ -597,36 +604,104 @@
     if (!d) return '';
     return `${d.date.slice(5).replace('-', '/')} (${d.weekday})${d.is_holiday ? ' 공휴일' : ''}`;
   }
+  // 예측 가능 기간(model-info available_from~available_to) 전체를 고르는 월 단위 달력
+  function findQuickDate(kind) {
+    const tomorrow = addDays(todayKst(), 1);
+    const pool = state.dates.filter(d => d.date >= tomorrow);
+    if (kind === 'today') return state.dates[0] || null;
+    if (kind === 'weekend') return pool.find(d => d.is_weekend) || null;
+    if (kind === 'holiday') return pool.find(d => d.is_holiday) || null;
+    return null;
+  }
+  const QUICK_DATES = [['today', '가장 가까운 날'], ['weekend', '다음 주말'], ['holiday', '다음 공휴일']];
+
   function initDatePicker(pickerId, hiddenInput, onChange) {
     const root = document.getElementById(pickerId);
     const trig = root.querySelector('.stn-trigger');
     const menu = root.querySelector('.stn-menu');
-    menu.innerHTML = '<div class="stn-menu-list"></div>';
-    const listEl = menu.querySelector('.stn-menu-list');
+    menu.innerHTML = `
+      <div class="cal-head">
+        <button type="button" class="cal-nav" data-step="-1" aria-label="이전 달">◀</button>
+        <span class="cal-title"></span>
+        <button type="button" class="cal-nav" data-step="1" aria-label="다음 달">▶</button>
+      </div>
+      <div class="cal-grid"></div>
+      <div class="cal-quick">${QUICK_DATES.map(([k, label]) => `<button type="button" class="cal-quick-btn" data-kind="${k}">${label}</button>`).join('')}</div>
+      <div class="cal-range"></div>`;
+    const titleEl = menu.querySelector('.cal-title');
+    const gridEl = menu.querySelector('.cal-grid');
+    const prevBtn = menu.querySelector('.cal-nav[data-step="-1"]');
+    const nextBtn = menu.querySelector('.cal-nav[data-step="1"]');
+    let viewMonth = '';
 
+    function firstMonth() { return state.dates.length ? state.dates[0].date.slice(0, 7) : ''; }
+    function lastMonth() { return state.dates.length ? state.dates[state.dates.length - 1].date.slice(0, 7) : ''; }
+    function shiftMonth(ym, step) {
+      const d = new Date(ym + '-01T00:00:00Z');
+      d.setUTCMonth(d.getUTCMonth() + step);
+      return d.toISOString().slice(0, 7);
+    }
+    function select(dateStr) {
+      hiddenInput.value = dateStr;
+      renderTrigger();
+      root.classList.remove('open');
+      onChange();
+    }
     function renderTrigger() {
       const d = getDateInfo(hiddenInput.value) || state.dates[0];
       trig.innerHTML = `<span class="${getDateColorClass(d)}" style="font-weight:800">${formatCalendarDate(d)}</span><span class="stn-caret">▼</span>`;
     }
-    function renderList() {
+    function renderMonth() {
       const cur = hiddenInput.value;
-      listEl.innerHTML = state.dates.map(d =>
-        `<div class="stn-opt${d.date === cur ? ' selected' : ''}" data-date="${d.date}"><span class="${getDateColorClass(d)}" style="font-weight:800">${formatCalendarDate(d)}</span></div>`
-      ).join('');
-      listEl.querySelectorAll('.stn-opt').forEach(opt => {
-        opt.addEventListener('click', () => {
-          hiddenInput.value = opt.dataset.date;
-          renderTrigger();
-          root.classList.remove('open');
-          onChange();
-        });
+      const [y, m] = viewMonth.split('-').map(Number);
+      titleEl.textContent = `${y}년 ${m}월`;
+      prevBtn.disabled = viewMonth <= firstMonth();
+      nextBtn.disabled = viewMonth >= lastMonth();
+      const firstDow = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
+      const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      const cells = ['일', '월', '화', '수', '목', '금', '토'].map((w, i) =>
+        `<span class="cal-dow${i === 0 ? ' date-hol' : (i === 6 ? ' date-sat' : '')}">${w}</span>`);
+      for (let i = 0; i < firstDow; i++) cells.push('<span class="cal-day empty"></span>');
+      for (let day = 1; day <= daysInMonth; day++) {
+        const dateStr = `${viewMonth}-${String(day).padStart(2, '0')}`;
+        const info = getDateInfo(dateStr);
+        if (!info) {
+          cells.push(`<span class="cal-day disabled">${day}</span>`);
+          continue;
+        }
+        const title = `${formatCalendarDate(info)}${info.is_holiday ? '' : ' ' + info.type}`;
+        cells.push(`<button type="button" class="cal-day ${getDateColorClass(info)}${dateStr === cur ? ' selected' : ''}" data-date="${dateStr}" title="${title}">${day}</button>`);
+      }
+      gridEl.innerHTML = cells.join('');
+      gridEl.querySelectorAll('button.cal-day').forEach(btn => {
+        btn.addEventListener('click', () => select(btn.dataset.date));
       });
     }
+    menu.querySelectorAll('.cal-nav').forEach(btn => {
+      btn.addEventListener('click', () => {
+        viewMonth = shiftMonth(viewMonth, Number(btn.dataset.step));
+        renderMonth();
+      });
+    });
+    menu.querySelectorAll('.cal-quick-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const d = findQuickDate(btn.dataset.kind);
+        if (d) select(d.date);
+      });
+    });
     trig.addEventListener('click', e => {
       e.stopPropagation();
       const wasOpen = root.classList.contains('open');
       document.querySelectorAll('.stn-picker.open').forEach(p => p.classList.remove('open'));
-      if (!wasOpen) { root.classList.add('open'); renderList(); }
+      if (!wasOpen) {
+        root.classList.add('open');
+        viewMonth = (hiddenInput.value || state.dates[0].date).slice(0, 7);
+        menu.querySelector('.cal-range').textContent = state.dates.length
+          ? `예측 가능: ${state.dates[0].date} ~ ${state.dates[state.dates.length - 1].date}`
+          : '';
+        menu.querySelectorAll('.cal-quick-btn').forEach(btn => { btn.disabled = !findQuickDate(btn.dataset.kind); });
+        renderMonth();
+      }
     });
     menu.addEventListener('click', e => e.stopPropagation());
     return { sync: renderTrigger };
@@ -955,7 +1030,8 @@
 
     document.getElementById('simple-title').innerHTML =
       `<span class="line-dot l${st.line}">${st.line}</span> ${escapeHtml(st.name)}역 시간대별 이용 예측` +
-      `<span class="badge slate ${getDateColorClass(dInfo)}" style="margin-left:6px">${dInfo ? formatCalendarDate(dInfo) : dateStr}</span>`;
+      `<span class="badge slate ${getDateColorClass(dInfo)}" style="margin-left:6px">${dInfo ? formatCalendarDate(dInfo) : dateStr}</span>` +
+      farDateBadge(dateStr);
 
     const slots = buildSlots(dateStr, sid, simpleResMins);
     let peakSlotIdx = 0;
@@ -1107,7 +1183,8 @@
     document.getElementById('rs-peak').textContent = `${res.peakStop.station_name} (${res.peakStop.arrival_time} · ${res.peakStop.predicted_passengers.toLocaleString()}명)`;
     document.getElementById('rs-alt').textContent = `${fmtTime(earlyMins)} 출발 시 ${diffPct >= 0 ? '+' : ''}${diffPct}%`;
     document.getElementById('offset-banner').querySelector('span').innerHTML =
-      `출발 시각(<b>${departStr}</b>) 기준 경유 <b>${res.stops.length}개 역</b>의 도착 시각별 예측 혼잡도입니다.`;
+      `출발 시각(<b>${departStr}</b>) 기준 경유 <b>${res.stops.length}개 역</b>의 도착 시각별 예측 혼잡도입니다.` +
+      farDateBadge(dateStr);
 
     const listEl = document.getElementById('route-list');
     listEl.innerHTML = '';
@@ -1202,7 +1279,7 @@
   }
 
   /* =========================================================
-     TAB 3: NATURAL LANGUAGE AUI (POST /api/v1/chat · Ollama Gemma + SKILL.md)
+     TAB 3: NATURAL LANGUAGE AUI (POST /api/v1/chat · Ollama Gemma / Gemini + SKILL.md)
      ========================================================= */
   const chatMessages = document.getElementById('chat-messages');
   const chatInput = document.getElementById('chat-input');
@@ -1210,6 +1287,38 @@
   let chatSessionId = null;
   let auiBusy = false;
   let llmModelName = '';
+  const backendSelect = document.getElementById('chat-backend');
+  const externalNote = document.getElementById('chat-external-note');
+  const chatBackends = new Map();
+
+  function currentBackend() {
+    return chatBackends.get(backendSelect.value) || null;
+  }
+  function onBackendChange() {
+    const b = currentBackend();
+    externalNote.hidden = !(b && b.sends_to_external);
+    if (b) {
+      llmModelName = b.model;
+      document.getElementById('chat-model-name').textContent = `${b.model} · ${b.label}`;
+      document.getElementById('llm-card-title').textContent = b.uses_local_gpu ? '로컬 LLM (Ollama)' : `외부 LLM (${b.label})`;
+      document.getElementById('llm-card-model').textContent = b.model;
+    }
+  }
+  async function loadChatBackends() {
+    try {
+      const res = await apiFetch('/chat/backends');
+      chatBackends.clear();
+      res.backends.forEach(b => chatBackends.set(b.id, b));
+      backendSelect.innerHTML = res.backends.map(b =>
+        `<option value="${escapeHtml(b.id)}"${b.available ? '' : ' disabled'}>${escapeHtml(b.label)}${b.available ? '' : ' (설정 안 됨)'}</option>`
+      ).join('');
+      backendSelect.value = res.default;
+      onBackendChange();
+    } catch (err) {
+      /* 백엔드 목록을 못 받으면 서버 기본값으로 질문한다 */
+    }
+  }
+  backendSelect.addEventListener('change', onBackendChange);
 
   function chatTs() {
     const t = fmtKstDateTime(new Date(), true).slice(11);
@@ -1342,6 +1451,21 @@
       hours.forEach(h => qs.append('hour', h));
       return `GET /api/v1/predictions?${qs.toString()} → ${tc.status_code}`;
     }
+    if (tc.tool === 'get_predictions_by_minute') {
+      const qs = new URLSearchParams();
+      if (args.station_id !== undefined) qs.append('station_id', args.station_id);
+      if (args.date !== undefined) qs.append('date', args.date);
+      const times = Array.isArray(args.times) ? args.times : (args.times !== undefined ? [args.times] : []);
+      times.forEach(t => qs.append('time', t));
+      if (args.step_minutes !== undefined) qs.append('step_minutes', args.step_minutes);
+      return `GET /api/v1/predictions/minutely?${qs.toString()} → ${tc.status_code}`;
+    }
+    if (tc.tool === 'get_calendar') {
+      const qs = new URLSearchParams();
+      if (args.date_from !== undefined) qs.append('date_from', args.date_from);
+      qs.append('date_to', args.date_to !== undefined ? args.date_to : (args.date_from !== undefined ? args.date_from : ''));
+      return `GET /api/v1/calendar?${qs.toString()} → ${tc.status_code}`;
+    }
     if (tc.tool === 'get_model_info') return `GET /api/v1/model-info → ${tc.status_code}`;
     if (tc.tool === 'list_stations') {
       return `GET /api/v1/stations${args.line_num !== undefined ? `?line_num=${args.line_num}` : ''} → ${tc.status_code}`;
@@ -1352,7 +1476,8 @@
   function setModelName(name) {
     if (!name) return;
     llmModelName = name;
-    document.getElementById('chat-model-name').textContent = `${name} · Ollama`;
+    const b = currentBackend();
+    document.getElementById('chat-model-name').textContent = `${name} · ${b ? b.label : 'LLM'}`;
     document.getElementById('llm-card-model').textContent = name;
   }
 
@@ -1365,9 +1490,10 @@
 
   const CHAT_ERROR_HINTS = {
     MODEL_UPDATING: '정기 모델 학습 중에는 GPU를 학습에 우선 배정합니다. 학습이 끝난 뒤 다시 질문해 주세요.',
-    LLM_UNAVAILABLE: '로컬 Ollama 서버(gemma)가 실행 중인지 확인해 주세요.',
+    LLM_UNAVAILABLE: '응답 모델 서버에 연결하지 못했습니다. 다른 모델을 고르거나 잠시 후 다시 시도해 주세요.',
+    BACKEND_UNAVAILABLE: '서버에 설정되지 않은 모델입니다. 다른 모델을 골라 주세요.',
     NETWORK_ERROR: 'API 서버(uvicorn)가 실행 중인지 확인해 주세요.',
-    RATE_LIMITED: '시연 서버의 GPU를 여러 사용자가 나눠 쓰고 있어 질문 횟수를 제한합니다.',
+    RATE_LIMITED: '시연 서버의 GPU와 외부 API 사용량을 여러 사용자가 나눠 쓰고 있어 질문 횟수를 제한합니다.',
   };
 
   async function handleUserQuery(query) {
@@ -1392,10 +1518,11 @@
     };
     thinking();
     const timer = setInterval(thinking, 200);
-    setTraceStep(1, 'active', '추론 중', `[${llmModelName || 'Gemma'}] SKILL.md + 현재 KST 달력 + model-info 주입\n질의: ${query}`);
+    setTraceStep(1, 'active', '추론 중', `[${llmModelName || 'LLM'}] SKILL.md + 현재 KST 달력 + model-info 주입\n질의: ${query}`);
 
     try {
-      const res = await apiFetch('/chat', { method: 'POST', body: { message: query, session_id: chatSessionId } });
+      const backend = currentBackend();
+      const res = await apiFetch('/chat', { method: 'POST', body: { message: query, session_id: chatSessionId, backend: backend ? backend.id : undefined } });
       clearInterval(timer);
       chatSessionId = res.session_id;
       setModelName(res.model);
@@ -1433,7 +1560,7 @@
     addChatMessage(
       'bot',
       `안녕하세요. <b>Busan-MetroFlow 자연어 AUI</b>입니다.<br>
-       원하는 <b>역사·날짜·시간대</b>를 자연어로 입력하시면, 로컬 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 이용객 수와 한산한 시간을 안내해 드립니다.`,
+       원하는 <b>역사·날짜·시간대</b>를 자연어로 입력하시면, 선택한 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 이용객 수와 한산한 시간을 안내해 드립니다.`,
       'skills/busan-metro/SKILL.md'
     );
   }
@@ -1462,13 +1589,21 @@
   /* =========================================================
      BOOTSTRAP
      ========================================================= */
+  const CALENDAR_CHUNK_DAYS = 92;  // GET /calendar 최대 기간 (api/calendar.py MAX_CALENDAR_SPAN_DAYS)
+
+  async function loadCalendarRange(from, to) {
+    const chunks = [];
+    for (let start = from; start <= to; start = addDays(start, CALENDAR_CHUNK_DAYS)) {
+      const end = addDays(start, CALENDAR_CHUNK_DAYS - 1) < to ? addDays(start, CALENDAR_CHUNK_DAYS - 1) : to;
+      chunks.push(apiFetch('/calendar', { params: { date_from: start, date_to: end } }));
+    }
+    return (await Promise.all(chunks)).flat();
+  }
+
   function buildDateList(calendarDays, info) {
     const today = todayKst();
     const usable = calendarDays.filter(d => d.date >= info.available_from && d.date <= info.available_to && d.date >= today);
-    const head = usable.slice(0, 14);
-    const lastHead = head.length ? head[head.length - 1].date : today;
-    const holidays = usable.filter(d => d.date > lastHead && d.is_holiday).slice(0, 2);
-    return [...head, ...holidays].map(d => ({
+    return usable.map(d => ({
       date: d.date,
       weekday: WEEKDAY_KO[d.weekday],
       is_holiday: !!d.is_holiday,
@@ -1478,6 +1613,7 @@
   }
 
   async function bootstrap() {
+    loadChatBackends();
     apiFetch('/ops/status').then(renderOpsStatus).catch(err => {
       appendLog('[SYSTEM]', `운영 상태 조회 실패: ${err.message}`, 'log-warn');
       agentThought.innerHTML = '<b>AI Agent 상태:</b> 운영 상태를 불러오지 못했습니다.';
@@ -1507,9 +1643,9 @@
 
     const today = todayKst();
     const from = info.available_from > today ? info.available_from : today;
-    const to = addDays(from, 60) < info.available_to ? addDays(from, 60) : info.available_to;
     try {
-      state.dates = buildDateList(await apiFetch('/calendar', { params: { date_from: from, date_to: to } }), info);
+      state.dates = buildDateList(await loadCalendarRange(from, info.available_to), info);
+      state.dateByStr = new Map(state.dates.map(d => [d.date, d]));
     } catch (err) {
       showDashboardError(err);
       return;

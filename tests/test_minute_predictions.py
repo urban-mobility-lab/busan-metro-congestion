@@ -307,8 +307,24 @@ def test_chat_uses_minute_tool_with_hourly_rate_rule(
 
     system_prompt = llm.calls[0][0]["content"]
     assert "`get_predictions_by_minute`를 쓴다" in system_prompt
+    assert "기본으로 `get_predictions_by_minute`를 쓴다" in system_prompt
     assert "'○분 동안 ○명'으로 말하지 않는다" in system_prompt
 
     payload = json.loads(llm.calls[1][-1]["content"])
     assert payload["body"]["slots"][0]["value"] == 3992
     assert payload["body"]["basis"] == "hourly_rate"
+
+
+def test_tool_descriptions_prioritize_minutely_for_general_queries(
+    store_path: Path,
+) -> None:
+    specs = build_prediction_tools(
+        stations=StationRepository(),
+        store=PredictionStore(store_path),
+        calendar=CalendarRepository(),
+        now_provider=lambda: FIXED_NOW,
+    )
+    by_name = {spec.definition.name: spec.definition.description for spec in specs}
+    assert "기본 조회 도구" in by_name["get_predictions_by_minute"]
+    assert "get_predictions_by_minute" in by_name["get_predictions"]
+    assert "하루 총합" in by_name["get_predictions"]

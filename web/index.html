@@ -66,7 +66,6 @@
               <p>수동 실행은 시연용 흐름 재현이며 실제 수집·학습·배치 추론은 구동하지 않습니다.</p>
             </div>
             <div class="agent-actions">
-              <span class="sim-tag">실제 구동 X</span>
               <button class="btn btn-primary" id="btn-run-mlops">파이프라인 수동 실행 (시뮬레이션)</button>
             </div>
           </div>
@@ -126,7 +125,7 @@
               <span style="background:#f59e0b"></span>
               <span style="background:#10b981"></span>
             </div>
-            <span>autonomous-mlops-agent · busan-metro-prod <span class="sim-tag">SIMULATION · 실제 구동 X</span></span>
+            <span>autonomous-mlops-agent · busan-metro-prod</span>
             <span id="term-elapsed" style="font-family:var(--mono);color:#34d399">IDLE</span>
           </div>
           <div class="term-body" id="term-body"></div>
@@ -339,9 +338,13 @@
           <div class="chat-top">
             <div>
               <div style="font-size:15px;font-weight:800">Busan-MetroFlow 자연어 AUI</div>
-              <div class="chat-sub">로컬 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 답변합니다</div>
+              <div class="chat-sub">선택한 LLM이 Skill 규칙에 따라 사전 예측 API를 조회해 답변합니다</div>
+              <div class="chat-external-note" id="chat-external-note" hidden>Gemini를 고르면 질문과 조회 결과가 Google 서버로 전송됩니다</div>
             </div>
             <div class="chat-top-actions">
+              <select class="backend-select" id="chat-backend" aria-label="응답 모델 선택">
+                <option value="ollama">로컬 Gemma (Ollama)</option>
+              </select>
               <span class="model-chip"><span class="live-dot"></span><span id="chat-model-name">로컬 Gemma (Ollama)</span></span>
               <button type="button" class="btn-ghost-dark" id="btn-new-chat">새 대화</button>
             </div>
@@ -353,6 +356,8 @@
             <button class="q-chip" data-q="내일 서면 1호선 출근 시간 이용객 알려줘">내일 서면 1호선 출근 시간 이용객</button>
             <button class="q-chip" data-q="내일 오후 6시에 해운대역이랑 연산역 3호선 중 어디가 더 붐벼?">내일 18시 해운대 vs 연산(3호선)</button>
             <button class="q-chip" data-q="내일 해운대역 언제 가면 한산해?">내일 해운대역 한산한 시간</button>
+            <button class="q-chip" data-q="내일 서면역 1호선 몇 시 몇 분쯤 가장 붐벼?">내일 서면 10분 단위 피크</button>
+            <button class="q-chip" data-q="석 달 뒤 첫째 주 토요일 부산역 오후 2시 이용객 알려줘">석 달 뒤 토요일 부산역 14시</button>
           </div>
 
           <form class="chat-input-bar" id="chat-form">
@@ -370,8 +375,8 @@
               <span>skills/busan-metro/SKILL.md</span>
             </div>
             <div class="llm-cards">
-              <div class="llm-mini active"><b>로컬 LLM (Ollama)</b><span id="llm-card-model">Gemma</span></div>
-              <div class="llm-mini active"><b>허용 도구</b>읽기 전용 4종</div>
+              <div class="llm-mini active"><b id="llm-card-title">로컬 LLM (Ollama)</b><span id="llm-card-model">Gemma</span></div>
+              <div class="llm-mini active"><b>허용 도구</b>읽기 전용 6종</div>
             </div>
           </div>
 
