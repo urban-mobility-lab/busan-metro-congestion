@@ -308,6 +308,7 @@ def test_chat_uses_minute_tool_with_hourly_rate_rule(
     system_prompt = llm.calls[0][0]["content"]
     assert "`get_predictions_by_minute`를 쓴다" in system_prompt
     assert "기본으로 `get_predictions_by_minute`를 쓴다" in system_prompt
+    assert "`get_predictions`를 함께 중복 호출하지 않는다" in system_prompt
     assert "'○분 동안 ○명'으로 말하지 않는다" in system_prompt
 
     payload = json.loads(llm.calls[1][-1]["content"])
@@ -326,5 +327,6 @@ def test_tool_descriptions_prioritize_minutely_for_general_queries(
     )
     by_name = {spec.definition.name: spec.definition.description for spec in specs}
     assert "기본 조회 도구" in by_name["get_predictions_by_minute"]
-    assert "get_predictions_by_minute" in by_name["get_predictions"]
+    assert "get_predictions_by_minute만 사용한다" in by_name["get_predictions"]
     assert "하루 총합" in by_name["get_predictions"]
+    assert "출퇴근 등 여러 시간 구간 합계" not in by_name["get_predictions"]
