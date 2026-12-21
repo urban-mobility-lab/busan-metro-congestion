@@ -1096,9 +1096,9 @@
         ctx.fill();
       }
 
-      if (i === cfg.selectedIdx) {
+      if (i === cfg.selectedIdx || i === hoverIdx) {
         ctx.save();
-        ctx.strokeStyle = '#0f172a';
+        ctx.strokeStyle = i === cfg.selectedIdx ? '#0f172a' : '#4f46e5';
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.roundRect(bx + 1, topY + 1, Math.max(2, barW - 2), Math.max(2, pH - 1), [radius, radius, 0, 0]);
@@ -1110,8 +1110,8 @@
     // 경로 이동 순서 추이선 + 정점 마커
     if (count > 1) {
       ctx.save();
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(100, 116, 139, 0.42)';
+      ctx.lineWidth = 1.5;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       ctx.beginPath();
@@ -1125,11 +1125,11 @@
     }
     for (let i = 0; i < count; i++) {
       const cx = barCenter(i);
-      const r = i === cfg.selectedIdx ? 5 : 3.2;
+      const r = (i === cfg.selectedIdx || i === hoverIdx) ? 4.2 : 2.8;
       ctx.save();
       ctx.fillStyle = stops[i].level.color;
       ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.arc(cx, topYs[i], r, 0, Math.PI * 2);
       ctx.fill();
@@ -1164,10 +1164,13 @@
       const s = stops[cfg.selectedIdx];
       const cx = barCenter(cfg.selectedIdx);
       const prefix = cfg.selectedIdx === cfg.peakIdx ? '최혼잡 · ' : '';
-      ctx.save();
-      ctx.fillStyle = '#0f172a';
-      ctx.fillRect(cx - 1, 24, 2, Math.max(0, topYs[cfg.selectedIdx] - 24));
-      ctx.restore();
+      const pinLineH = Math.max(0, topYs[cfg.selectedIdx] - 24);
+      if (pinLineH > 0) {
+        ctx.save();
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(cx - 1, 24, 2, pinLineH);
+        ctx.restore();
+      }
       drawPill(
         ctx,
         cx,
@@ -1178,14 +1181,17 @@
       );
     }
 
-    // 호버 경유 역 안내선 + 툴팁
+    // 호버 경유 역 안내선(막대 상단까지만 연결) + 툴팁
     if (hoverIdx >= 0 && hoverIdx < count && hoverIdx !== cfg.selectedIdx) {
       const s = stops[hoverIdx];
       const cx = barCenter(hoverIdx);
-      ctx.save();
-      ctx.fillStyle = '#4f46e5';
-      ctx.fillRect(cx - 1, 50, 2, baseY - 50);
-      ctx.restore();
+      const hoverLineH = Math.max(0, topYs[hoverIdx] - 50);
+      if (hoverLineH > 0) {
+        ctx.save();
+        ctx.fillStyle = '#4f46e5';
+        ctx.fillRect(cx - 1, 50, 2, hoverLineH);
+        ctx.restore();
+      }
       drawPill(
         ctx,
         cx,
