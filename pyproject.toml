@@ -17,6 +17,7 @@ dependencies = [
     "optuna>=5.0.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
+    "mcp>=2.3.0,<3",
 ]
 
 [project.optional-dependencies]
@@ -36,6 +37,7 @@ cpu = [
 
 [project.scripts]
 busan-metro = "busan_metro_congestion.run_pipeline:cli_main"
+busan-metro-mcp = "busan_metro_congestion.api.mcp_server:cli_main"
 
 [build-system]
 requires = ["setuptools>=61.0.0", "wheel"]
