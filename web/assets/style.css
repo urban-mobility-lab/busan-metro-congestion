@@ -413,7 +413,31 @@ html, body {
 .chat-card .date-sat { color: #60a5fa; }
 .chat-card .date-hol { color: #f87171; }
 .date-picker .stn-trigger { min-width: 132px; }
-.date-picker .stn-menu { width: 176px; }
+.date-picker .stn-menu { width: 264px; padding: 8px; gap: 6px; }
+.cal-head { display: flex; align-items: center; justify-content: space-between; }
+.cal-title { font-size: 13.5px; font-weight: 800; color: var(--ink); }
+.cal-nav {
+  border: 1px solid #cbd5e1; background: #fff; border-radius: 6px;
+  width: 28px; height: 26px; font-size: 11px; color: var(--muted); cursor: pointer;
+}
+.cal-nav:disabled { opacity: .35; cursor: default; }
+.cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+.cal-dow { text-align: center; font-size: 11px; font-weight: 800; color: var(--muted); padding: 2px 0; }
+.cal-day {
+  height: 30px; border: none; background: transparent; border-radius: 7px;
+  font-family: var(--font); font-size: 12.5px; font-weight: 700; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+button.cal-day:hover { background: #f1f5f9; }
+.cal-day.selected { background: var(--green-700); color: #fff; }
+.cal-day.disabled { color: #cbd5e1; cursor: default; }
+.cal-quick { display: flex; gap: 4px; }
+.cal-quick-btn {
+  flex: 1; border: 1px solid var(--green-200); background: var(--green-100); color: var(--green-900);
+  border-radius: 6px; padding: 4px 0; font-size: 11.5px; font-weight: 700; cursor: pointer;
+}
+.cal-quick-btn:disabled { opacity: .4; cursor: default; }
+.cal-range { font-size: 11px; color: var(--muted); text-align: center; }
 .preset-chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .preset-chip {
   background: var(--green-100); color: var(--green-900); border: 1px solid var(--green-200);

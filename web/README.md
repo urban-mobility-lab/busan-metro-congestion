@@ -37,7 +37,8 @@ uv run uvicorn busan_metro_congestion.api.app:app --host 127.0.0.1 --port 8000
 ### 2. Web 대시보드
 
 - 날짜를 고를 때마다 `GET /api/v1/predictions/network?date=`로 그날 전 역 24시간 예측을 한 번에 받아 캐시합니다.
-- 날짜 목록은 `GET /api/v1/calendar`와 `model-info`의 예측 가능 기간으로 만들며, 오늘(KST)부터 14일과 그 이후 가까운 공휴일 2일을 보여 줍니다.
+- 날짜는 월 단위 달력에서 `model-info`의 예측 가능 기간(`available_from`~`available_to`) 중 오늘(KST) 이후 아무 날이나 고릅니다. 요일·공휴일은 `GET /api/v1/calendar`를 최대 기간(92일) 단위로 나눠 받으며, 가장 가까운 날·다음 주말·다음 공휴일로 바로 이동할 수 있습니다.
+- 응답의 `far_date_notice`가 `true`인 날짜(예측 생성일로부터 `BUSAN_METRO_FAR_DATE_NOTICE_DAYS`일 이상 뒤)는 "전년 실적 기반 · N일 뒤 예측" 배지로 정확도가 낮을 수 있음을 알립니다.
 - 혼잡 등급(여유·보통·주의·혼잡)은 저장소 전체 운행 시간대(05~24시) 예측값의 p50·p78·p92 분위수로 나눈 **상대 등급**입니다. 혼잡률(%)이 아닙니다.
 - 회색 막대 "평시 기준"은 활성 모델의 학습 기간 (역 × 요일 유형 × 시간대) 평균입니다.
 - 10분 단위 값은 시간대 예측값(h시~h+1시 합계)을 구간 중앙 h:30에 두고 단조 3차 보간(PCHIP)한 **그 시각 무렵의 시간당 환산 인원**입니다. 매시 30분 값은 그 시간대 예측값과 같고, 10분 동안의 인원이 아닙니다. 서버 `GET /api/v1/predictions/minutely`와 같은 규칙입니다.
