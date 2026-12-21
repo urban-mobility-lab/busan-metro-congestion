@@ -793,8 +793,11 @@ def build_prediction_tools(
             ToolDefinition(
                 name="get_predictions",
                 description=(
-                    "GET /api/v1/predictions — 특정 역·날짜·시간대의 예측 승객 수"
-                    "(시간당 승차+하차 합계)와 결정론적 집계 요약(summary)을 조회한다."
+                    "GET /api/v1/predictions — 특정 역·날짜의 1시간 단위 예측 승객 수"
+                    "(시간당 승차+하차 합계)와 구간·하루 합계 요약(summary)을 조회한다. "
+                    "하루 총합, 출퇴근 등 여러 시간 구간 합계, 자정 직후(hour=24, 00~05시) "
+                    "조회에 사용한다. 일반 피크·한산 시간 추천·혼잡 추이·특정 시각 질문은 "
+                    "get_predictions_by_minute를 우선 사용한다."
                 ),
                 input_schema={
                     "type": "object",
@@ -825,10 +828,11 @@ def build_prediction_tools(
             ToolDefinition(
                 name="get_predictions_by_minute",
                 description=(
-                    "GET /api/v1/predictions/minutely — 시간대 예측을 분 단위로 보간한 "
-                    "'그 시각 무렵의 시간당 환산 승객 수'를 조회한다. '8시 10분', '8시 반쯤', "
-                    "'몇 시 몇 분쯤 가장 붐벼?'처럼 1시간보다 짧은 단위 질문에 사용한다. "
-                    "값은 그 몇 분 동안의 인원이 아니다. summary.peak_slot·quiet_top3_slots_06_22를 그대로 쓴다."
+                    "GET /api/v1/predictions/minutely — 시간대 예측을 분 단위(기본 10분, "
+                    "WebUI와 동일 PCHIP 보간)로 세분화한 '그 시각 무렵의 시간당 환산 승객 수'를 "
+                    "조회한다. 피크 시각, 한산한 시간 추천, 출퇴근·특정 시각 혼잡 추이 및 비교 등 "
+                    "일반 질문의 기본 조회 도구로 우선 사용한다. 값은 그 몇 분 동안의 인원이 아니다. "
+                    "summary.peak_slot·quiet_top3_slots_06_22를 그대로 쓴다."
                 ),
                 input_schema={
                     "type": "object",
