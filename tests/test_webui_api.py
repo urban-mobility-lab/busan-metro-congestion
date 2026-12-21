@@ -452,6 +452,7 @@ def test_webui_served_under_ui_with_root_redirect(tmp_path: Path) -> None:
     page = client.get("/ui/")
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]
+    assert "실제 구동 X" not in page.text
     for asset in re.findall(r'(?:src|href)="\./([^"]+)"', page.text):
         assert client.get(f"/ui/{asset}").status_code == 200, asset
 
