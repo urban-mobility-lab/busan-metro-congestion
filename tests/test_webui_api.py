@@ -514,6 +514,17 @@ def test_webui_far_date_badge_reads_network_fields(tmp_path: Path) -> None:
     assert fields <= set(body)
 
 
+def test_webui_route_chart_renders_route_profile(tmp_path: Path) -> None:
+    """이동 경로 혼잡도 우측 그래프가 단일 역 24시간 대신 이동 경로 추이를 렌더링한다."""
+    page = _client(tmp_path, web_dir=DEFAULT_WEB_DIR).get("/ui/").text
+    assert "이동 경로 상 혼잡도 추이" in page
+    script = (DEFAULT_WEB_DIR / "assets" / "app.js").read_text(encoding="utf-8")
+    assert "function renderRouteProfileCanvas(" in script
+    assert "function renderRouteChart(" in script
+    assert "baseline_passengers: basePax" in script
+    assert "function renderStationDetail(" not in script
+
+
 # ---------------------------------------------------------------------------
 # GitHub Pages 배포 대응: CORS 허용 출처, 자연어 AUI IP별 요청 제한
 # ---------------------------------------------------------------------------
